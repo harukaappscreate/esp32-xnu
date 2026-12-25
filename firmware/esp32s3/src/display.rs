@@ -19,9 +19,14 @@ pub const BAND: usize = 2;
 pub const BAND_BYTES: usize = W * 2 * BAND;
 
 pub const COLS: usize = 40;
-pub const ROWS: usize = 22;
+pub const ROWS: usize = 18;
 const CELL_H: usize = 10;
-const TOP_MARGIN: usize = 10;
+const TOP_MARGIN: usize = 4;
+
+pub const WAVE_Y0: usize = 188;
+pub const WAVE_H: usize = 48;
+pub const WAVE_MID: usize = WAVE_Y0 + WAVE_H / 2; // 212
+pub const WAVE_AMP: i32 = 20;
 
 pub const BG: u16 = 0x0000;
 pub const WHITE: u16 = 0xFFFF;
@@ -29,6 +34,7 @@ pub const GREEN: u16 = 0x07E0;
 pub const YELLOW: u16 = 0xFFE0;
 pub const RED: u16 = 0xF800;
 pub const CYAN: u16 = 0x07FF;
+pub const GRAY: u16 = 0x8410;
 
 pub struct Console<'d> {
     spi: Option<SpiDma<'d, Blocking>>,
@@ -38,6 +44,11 @@ pub struct Console<'d> {
     lines: [[u8; COLS]; ROWS],
     colors: [u16; ROWS],
     row: usize,
+    col: usize,
+    wave_min: [i8; W],
+    wave_max: [i8; W],
+    wave_cols: usize,
+    wave_color: u16,
 }
 
 impl<'d> Console<'d> {
@@ -50,6 +61,11 @@ impl<'d> Console<'d> {
             lines: [[b' '; COLS]; ROWS],
             colors: [WHITE; ROWS],
             row: 0,
+            col: 0,
+            wave_min: [0; W],
+            wave_max: [0; W],
+            wave_cols: 0,
+            wave_color: CYAN,
         }
     }
 
@@ -143,10 +159,40 @@ impl<'d> Console<'d> {
         }
         self.colors.fill(WHITE);
         self.row = 0;
+        self.col = 0;
+        self.wave_min.fill(0);
+        self.wave_max.fill(0);
+        self.wave_cols = 0;
+        self.wave_color = CYAN;
+        self.draw_wave_band();
     }
 
     #[inline]
     pub fn render_scanline(&self, y: usize, out: &mut [u16; W]) {
+        if y >= WAVE_Y0 && y < WAVE_Y0 + WAVE_H {
+            out.fill(BG);
+            if y == WAVE_Y0 || y == WAVE_Y0 + WAVE_H - 1 {
+                out.fill(GRAY);
+                return;
+            }
+            out[0] = GRAY;
+            out[W - 1] = GRAY;
+            let dy = (y as i32) - (WAVE_MID as i32);
+            if y == WAVE_MID {
+                for x in 1..(W - 1) {
+                    out[x] = GRAY;
+                }
+            }
+            let drawn = self.wave_cols.min(W - 2);
+            for x in 1..=drawn {
+                let lo = self.wave_min[x] as i32;
+                let hi = self.wave_max[x] as i32;
+                if dy >= lo && dy <= hi {
+                    out[x] = self.wave_color;
+                }
+            }
+            return;
+        }
         if y < TOP_MARGIN || y >= TOP_MARGIN + ROWS * CELL_H {
             out.fill(BG);
             return;
@@ -166,6 +212,60 @@ impl<'d> Console<'d> {
                 out[base + bit] = if (bits & (0x80 >> bit)) != 0 { fg } else { BG };
             }
         }
+    }
+
+    pub fn draw_wave_band(&mut self) {
+        let y0 = WAVE_Y0 as u16;
+        let y1 = (WAVE_Y0 + WAVE_H - 1) as u16;
+        let mut scan_a = [BG; W];
+        let mut scan_b = [BG; W];
+        self.window(0, y0, (W - 1) as u16, y1);
+        self.cmd(0x2C, &[]);
+        self.dc.set_high();
+        for band in 0..(WAVE_H / BAND) {
+            let line_a = WAVE_Y0 + band * BAND;
+            let line_b = line_a + 1;
+            self.render_scanline(line_a, &mut scan_a);
+            self.render_scanline(line_b, &mut scan_b);
+            {
+                let dst = &mut self.tx.as_mut().unwrap().as_mut_slice()[..BAND_BYTES];
+                for (si, row_px) in [&scan_a, &scan_b].iter().enumerate() {
+                    let row_off = si * W * 2;
+                    for (x, &c) in row_px.iter().enumerate() {
+                        let o = row_off + x * 2;
+                        dst[o] = (c >> 8) as u8;
+                        dst[o + 1] = c as u8;
+                    }
+                }
+            }
+            self.send_band(BAND_BYTES);
+        }
+    }
+
+    pub fn wave_reset(&mut self, color: u16) {
+        self.wave_min.fill(0);
+        self.wave_max.fill(0);
+        self.wave_cols = 0;
+        self.wave_color = color;
+        self.draw_wave_band();
+    }
+
+    #[inline]
+    pub fn wave_set_col(&mut self, x: usize, min_px: i8, max_px: i8) {
+        if x >= 1 && x < W - 1 {
+            let lo = min_px.clamp(-(WAVE_AMP as i8), WAVE_AMP as i8);
+            let hi = max_px.clamp(-(WAVE_AMP as i8), WAVE_AMP as i8);
+            self.wave_min[x] = lo.min(hi);
+            self.wave_max[x] = lo.max(hi);
+            if x > self.wave_cols {
+                self.wave_cols = x;
+            }
+        }
+    }
+
+    pub fn wave_finish(&mut self, color: u16) {
+        self.wave_color = color;
+        self.draw_wave_band();
     }
 
     fn draw_row(&mut self, row: usize) {
@@ -333,16 +433,24 @@ impl<'d> Console<'d> {
         self.row.saturating_sub(1)
     }
 
+    fn scroll_up(&mut self, redraw_bottom: bool) {
+        for r in 0..(ROWS - 1) {
+            self.lines[r] = self.lines[r + 1];
+            self.colors[r] = self.colors[r + 1];
+        }
+        self.lines[ROWS - 1].fill(b' ');
+        self.colors[ROWS - 1] = WHITE;
+        self.row = ROWS - 1;
+        self.col = 0;
+        let limit = if redraw_bottom { ROWS } else { ROWS - 1 };
+        for r in 0..limit {
+            self.draw_row(r);
+        }
+    }
+
     pub fn print_line(&mut self, color: u16, text: &str) {
         if self.row >= ROWS {
-            for r in 0..(ROWS - 1) {
-                self.lines[r] = self.lines[r + 1];
-                self.colors[r] = self.colors[r + 1];
-            }
-            self.row = ROWS - 1;
-            for r in 0..(ROWS - 1) {
-                self.draw_row(r);
-            }
+            self.scroll_up(false);
         }
         let r = self.row;
         self.lines[r].fill(b' ');
@@ -352,6 +460,65 @@ impl<'d> Console<'d> {
         self.colors[r] = color;
         self.draw_row(r);
         self.row += 1;
+        self.col = 0;
+    }
+
+    /// Append raw terminal bytes at the current cursor, scrolling upward when full.
+    pub fn put_bytes(&mut self, color: u16, bytes: &[u8]) {
+        let mut dirty_mask: u32 = 0;
+        for &ch in bytes {
+            if self.row >= ROWS {
+                self.scroll_up(true);
+                dirty_mask = 0;
+            }
+            match ch {
+                b'\r' => {
+                    self.col = 0;
+                }
+                b'\n' => {
+                    self.col = 0;
+                    self.row += 1;
+                    if self.row >= ROWS {
+                        self.scroll_up(true);
+                        dirty_mask = 0;
+                    }
+                }
+                0x08 | 0x7F => {
+                    if self.col > 0 {
+                        self.col -= 1;
+                        self.lines[self.row][self.col] = b' ';
+                        dirty_mask |= 1u32 << self.row;
+                    }
+                }
+                0x20..=0x7E => {
+                    if self.col >= COLS {
+                        self.col = 0;
+                        self.row += 1;
+                        if self.row >= ROWS {
+                            self.scroll_up(true);
+                            dirty_mask = 0;
+                        }
+                    }
+                    self.lines[self.row][self.col] = ch;
+                    self.colors[self.row] = color;
+                    self.col += 1;
+                    dirty_mask |= 1u32 << self.row;
+                }
+                _ => {}
+            }
+        }
+        if dirty_mask != 0 {
+            for r in 0..ROWS {
+                if (dirty_mask & (1u32 << r)) != 0 {
+                    self.draw_row(r);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn put_char(&mut self, color: u16, ch: u8) {
+        self.put_bytes(color, &[ch]);
     }
 
     pub fn print_wrapped(&mut self, color: u16, text: &str) {

@@ -28,6 +28,11 @@ pub trait GuestRam {
     fn write_u16(&mut self, pa: u64, val: u16) -> Result<(), MemFault>;
     fn write_u32(&mut self, pa: u64, val: u32) -> Result<(), MemFault>;
     fn write_u64(&mut self, pa: u64, val: u64) -> Result<(), MemFault>;
+
+    /// Side-effect-free byte read (used by read-only audio DMA doorbell).
+    fn peek_u8(&mut self, pa: u64) -> Result<u8, MemFault> {
+        self.read_u8(pa)
+    }
 }
 
 /// Physical address bus for XNU `RELEASE_ARM64_VMAPPLE`.
@@ -232,5 +237,58 @@ mod tests {
         ram.write_u64(0x4100_3FFD, v).unwrap();
         assert_eq!(ram.allocated_slots, 2);
         assert_eq!(ram.read_u64(0x4100_3FFD).unwrap(), v);
+    }
+
+    #[test]
+    fn pl011_rx_fifo_and_prompt_detection() {
+        let mut u = super::pl011::Pl011::new();
+        assert!(u.rx_empty());
+        assert_eq!(u.read(0x18), 0x90); // TXFE | RXFE
+        assert_eq!(u.read(0x3C), 0x00); // UARTRIS empty
+        u.write(0x38, 0x10, &mut ()); // enable RXIM
+        assert_eq!(u.push_rx_bytes(b"hi\n"), 3);
+        assert!(!u.rx_empty());
+        assert_eq!(u.read(0x18), 0x80); // TXFE only
+        assert_eq!(u.read(0x3C), 0x10); // RXRIS
+        assert_eq!(u.read(0x40), 0x10); // RXMIS
+        assert_eq!(u.read(0x00), b'h' as u32);
+        assert_eq!(u.read(0x00), b'i' as u32);
+        assert_eq!(u.read(0x00), b'\n' as u32);
+        assert!(u.rx_empty());
+        assert_eq!(u.read(0x18), 0x90);
+
+        for &b in b"hello from haruka_apps\n> " {
+            u.write(0x00, b as u32, &mut ());
+        }
+        assert!(u.hello_seen);
+        assert_eq!(u.prompt_count, 1);
+    }
+
+    #[test]
+    fn pl011_audio_doorbell_and_fnv32() {
+        let mut u = super::pl011::Pl011::new();
+        let pcm = [0x01u8, 0x02, 0xFE, 0xFF];
+        let fnv = super::pl011::fnv1a_32(&pcm);
+        let start_msg = "\x1b]S,100004004,100010004,21120\x07";
+        for &b in start_msg.as_bytes() {
+            u.write(0x00, b as u32, &mut ());
+        }
+        let st = u.take_pending_audio_start().expect("expected audio start");
+        assert_eq!(st.buf_va, 0x100004004);
+        assert_eq!(st.len_va, 0x100010004);
+        assert_eq!(st.total_samples, 21120);
+        assert!(u.take_pending_audio_start().is_none());
+
+        let msg = std::format!("\x1b]A,104008000,2,{fnv:x}\x07> ");
+        for &b in msg.as_bytes() {
+            u.write(0x00, b as u32, &mut ());
+        }
+        assert_eq!(u.audio_events, 1);
+        let req = u.take_pending_audio().expect("expected audio doorbell");
+        assert_eq!(req.va, 0x104008000);
+        assert_eq!(req.samples, 2);
+        assert_eq!(req.fnv32, fnv);
+        assert!(u.take_pending_audio().is_none());
+        assert_eq!(u.prompt_count, 1);
     }
 }

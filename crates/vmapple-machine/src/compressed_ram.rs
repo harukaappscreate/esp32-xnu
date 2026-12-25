@@ -659,6 +659,29 @@ impl<'a> GuestRam for CompressedSparseRam<'a> {
         Ok(b[0])
     }
 
+    /// Read a byte without updating LRU order for hot frames (audio DMA peek).
+    #[inline]
+    fn peek_u8(&mut self, pa: u64) -> Result<u8, MemFault> {
+        let rel = self.check_bounds(pa, 1)?;
+        let page_idx = rel >> PAGE_SHIFT;
+        let page_off = rel & PAGE_MASK;
+        let cur = self.meta.page_slot[page_idx];
+        if cur < self.hot_cap {
+            return Ok(self.psram_pool[(cur as usize) * PAGE_SIZE + page_off]);
+        }
+        if cur == STATE_ZERO {
+            return Ok(0);
+        }
+        if cur == STATE_UNALLOC || cur == STATE_FLASH {
+            let img_end = self.phys_base + (self.flash_img.len() as u64);
+            if pa >= self.phys_base && pa < img_end {
+                return Ok(self.flash_img[(pa - self.phys_base) as usize]);
+            }
+            return Ok(0);
+        }
+        self.read_u8(pa)
+    }
+
     #[inline]
     fn read_u16(&mut self, pa: u64) -> Result<u16, MemFault> {
         let mut b = [0u8; 2];

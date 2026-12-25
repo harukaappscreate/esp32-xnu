@@ -20,7 +20,10 @@ Apple が配布するバイナリ（カーネル、kext、KDK、IPSW、launchd�
 - `crates/aarch64-core`, `crates/vmapple-machine`, `crates/esp32xnu-pc`: `#![no_std]`（`aarch64-core`, `vmapple-machine`）で外部依存ゼロの独自実装
 - `crates/vmapple-machine/src/lz4.rs`: 標準 LZ4 ブロック形式の仕様に合わせて書いた `#![no_std]` 実装（外部クレート不使用、64-bit FNV-1a ページハッシュと全 0 判定を含む）。公式 LZ4 と似ている所は、下の「似ている所がある他のプロジェクト」に書いた
 - `crates/vmapple-machine/src/compressed_ram.rs`: 8 MiB PSRAM 内 LZ4 圧縮スパース RAM（コンパクション、全 0・Flash 一致ページ破棄、展開毎チェックサム検証付き）
-- `init/init.S`, `init/build_init.sh`: 外部ライブラリ・`dyld`・Apple 配布バイナリを一切使わない静的 `arm64` Mach-O の PID 1（`elkir0/darwintv` の `tools/init` は仕組みのみ参考にし、コードは写していない）
+- `init/init.S`, `init/build_init.sh`: 外部ライブラリ・`dyld`・Apple 配布バイナリを一切使わない静的 `arm64` Mach-O の PID 1（0.5.0 最小版、`elkir0/darwintv` の `tools/init` は仕組みのみ参考にし、コードは写していない。0.7.0 でも参照用として保持）
+- `init/start.S`, `init/shell.c`, `init/synth.h`, `init/synth.c`, `init/build_init.sh`: 外部ライブラリ・`dyld`・Apple 配布バイナリを一切使わない静的 `arm64` Mach-O の PID 1 対話シェルおよび純整数フォルマント音声合成器（8 kHz 16-bit モノラル、浮動小数点不使用。SAM、MacinTalk、eSpeak、既存の Klatt 合成や音素表は写さずに独自実装）
+- `tools/talk.py`: リセットなしの USB シリアル対話クライアント（ローカルエコー・端末復元・波形検証・WAV 保存・Mac 再生・LCD PNG 保存）
+- `tools/make_demo_mp4.py`: カメラ不使用の LCD 再現＋実機 WAV 合成による MP4 生成スクリプト
 
 ## XNU 向けパッチ（APSL 2.0）
 `patches/xnu-12377.121.6/` の **27 本**は、KDK なしで `RELEASE_ARM64_VMAPPLE` をビルドし（`0001`〜`0010`）、kext なしで BSD の著作権行まで起動し（`0011`〜`0015`）、さらに `mockfs` と自作 PID 1（`hello from haruka_apps`）まで起動する（`0016`〜`0027`）ための、XNU の変更です。
@@ -71,7 +74,7 @@ Apple が配布するバイナリ（カーネル、kext、KDK、IPSW、launchd�
 QEMU は PC 上で外部のプログラムとして動かし、結果を 1 命令ずつ比べるために使いました。比べられるように、次の値と動作は QEMU に合わせています。
 
 - ID レジスタとキャッシュ情報レジスタの値、`FPCR` のトラップ有効化ビットを書けなくすること（`sysreg.rs`）
-- 割り込み・例外に入る時に `NZCV` / `UAO` / `DIT` を 0 にし、`FEAT_NMI` 広告時は `PSTATE.ALLINT` を設定すること（`exec.rs` の `enter_el1_exception`）
+- 割り込み・例外に入る時に `NZCV` / `UAO` / `DIT` を 0 にし、`FEAT_NMI` 広告時は `SCTLR_EL1.SPINTMASK`（bit 62）に応じて `PSTATE.ALLINT` を設定すること、および EL0 からの特権システムレジスタ・`ERET` で未定義命令例外を発生させること（`exec.rs` の `enter_el1_exception` / `take_el0_undef`）
 - `AT S1E1R`/`W`/`RP`/`WP` および `AT S1E0R`/`W` の結果（`PAR_EL1`）の決まったビット（`mmu.rs`）
 - GIC の初期値（`gicv3.rs`）
 
@@ -120,8 +123,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### ios-sweet（`init/init.S`）
-`sp` をそろえる 3 命令と、`/dev/console` を開いて書き、`SYS_select` で待ち続ける流れが、[dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) の `tools/sweet-init.S` と似ています。
+### ios-sweet（`init/init.S`, `init/start.S`）
+`sp` をそろえる 3 命令（`init/init.S` と `init/start.S`）と、`/dev/console` を開いて書き、`SYS_select` で待ち続ける流れ（`init/init.S`）が、[dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) の `tools/sweet-init.S` と似ています。
 
 ```text
 MIT License

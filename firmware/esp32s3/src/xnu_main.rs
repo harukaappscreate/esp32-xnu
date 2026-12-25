@@ -1,4 +1,4 @@
-//! ESP32-S3 (N16R8) XNU Target B (xnu-12377.121.6, VMAPPLE) boot firmware.
+//! ESP32-S3 (N16R8) XNU Target B (xnu-12377.121.6, VMAPPLE) interactive shell firmware.
 //!
 //! Copyright (c) 2026 haruka_apps. MIT License.
 //!
@@ -12,10 +12,15 @@
 //!   on any mismatch (`MemFault::DecompressCorrupt`).
 //! - Any write to strictly immutable Flash RO ranges halts immediately with
 //!   step, PC, VA, PA, size, and value shown on both ILI9341 LCD and USB serial.
-//! - Every 5,000,000 instructions, a full-register FNV-1a checksum (`PC`, `SP`,
-//!   `PSTATE`, `X0..X30`, `V0..V31`) is compared against PC golden values.
-//! - After reaching `hello from haruka_apps`, repeats the delimited serial log and
-//!   a lossless Base64 PAL8_RLE1 dump of the exact 320x240 LCD pixels every 10 s.
+//! - Phase 1 (deterministic self-test): injects `hello`, `help`, `uname`, `mem` at
+//!   fixed instruction counts, verifies all 26 checkpoints + FINAL + `hello` waveform
+//!   FNV-1a checksum against PC golden values, then emits one `ESP32XNU_LOG` +
+//!   `ESP32XNU_LCD` capture bundle.
+//! - Phase 2 (live interactive shell): bridges USB-Serial-JTAG RX into PL011 RX,
+//!   mirrors live PL011 TX to both USB serial and scrolling ILI9341 LCD (text above
+//!   the waveform strip), renders a progressive CYAN->GREEN waveform while XNU
+//!   synthesizes speech, streams verified Base64 8 kHz PCM for `tools/talk.py`, and
+//!   fast-forwards XNU's `machine_idle` wait (with 1 ms-polled sleep).
 
 #![no_std]
 #![no_main]
@@ -41,11 +46,13 @@ use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode;
 use esp_hal::system::reset_reason;
 use esp_hal::time::{Instant, Rate};
+use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_println::Printer;
 
+use aarch64_core::mmu::{walk_s1, AccessType};
 use aarch64_core::{Cpu, MemFault, StepError, TimerSource, VirtualTimer, ZeroHvcHandler};
-use vmapple_machine::pl011::Pl011Sink;
-use vmapple_machine::{CompressedMeta, CompressedSparseRam, VmAppleBus};
+use vmapple_machine::pl011::{AudioDoorbell, Pl011Sink};
+use vmapple_machine::{CompressedMeta, CompressedSparseRam, GuestRam, VmAppleBus};
 
 static mut RAM_META: CompressedMeta = CompressedMeta::zeroed();
 
@@ -56,6 +63,9 @@ const XNU_FLASH_OFFSET: u32 = 0x0011_0000;
 const EXTMEM_ORIGIN: u32 = 0x3C00_0000;
 const MMU_PAGE_SIZE: u32 = 0x0001_0000; // 64 KiB
 const MMU_ACCESS_FLASH: u32 = 0;
+/// `machine_idle()` entry VA for the current `b_64m_v060` XNU build (Phase-2 only).
+const MACHINE_IDLE_PC: u64 = 0xFFFF_FE00_0746_A4CC;
+const LCD_RING_CAP: usize = 256;
 
 const BOOT_LOG_CAP: usize = 12288;
 
@@ -208,14 +218,294 @@ fn map_flash_xip(vaddr: u32, flash_paddr: u32, num_pages_64k: u32) -> i32 {
     res
 }
 
-struct SerialMirrorSink;
+struct SerialMirrorSink {
+    log_to_boot: bool,
+    capture_lcd: bool,
+    osc_state: u8,
+    lcd_buf: [u8; LCD_RING_CAP],
+    lcd_head: usize,
+    lcd_tail: usize,
+    lcd_count: usize,
+}
+
+impl SerialMirrorSink {
+    const fn new() -> Self {
+        Self {
+            log_to_boot: true,
+            capture_lcd: false,
+            osc_state: 0,
+            lcd_buf: [0; LCD_RING_CAP],
+            lcd_head: 0,
+            lcd_tail: 0,
+            lcd_count: 0,
+        }
+    }
+
+    fn drain_lcd(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0usize;
+        while n < out.len() && self.lcd_count > 0 {
+            out[n] = self.lcd_buf[self.lcd_head];
+            self.lcd_head = (self.lcd_head + 1) % LCD_RING_CAP;
+            self.lcd_count -= 1;
+            n += 1;
+        }
+        n
+    }
+}
 
 impl Pl011Sink for SerialMirrorSink {
     #[inline]
     fn write_byte(&mut self, b: u8) {
-        // Mirror live kernel UART bytes to USB serial (avoid duplicating CR in line buffer).
+        // Hide internal OSC audio doorbells (`ESC ] ... BEL`) from serial/LCD/BOOT_LOG.
+        match self.osc_state {
+            0 => {
+                if b == 0x1B {
+                    self.osc_state = 1;
+                    return;
+                }
+            }
+            1 => {
+                if b == b']' {
+                    self.osc_state = 2;
+                    return;
+                }
+                if b == 0x1B {
+                    return;
+                }
+                self.osc_state = 0;
+            }
+            _ => {
+                if b == 0x07 {
+                    self.osc_state = 0;
+                } else if b == 0x1B {
+                    self.osc_state = 1;
+                }
+                return;
+            }
+        }
         serial_write(&[b]);
-        log_append_raw(&[b]);
+        if self.log_to_boot {
+            log_append_raw(&[b]);
+        }
+        if self.capture_lcd && self.lcd_count < LCD_RING_CAP {
+            self.lcd_buf[self.lcd_tail] = b;
+            self.lcd_tail = (self.lcd_tail + 1) % LCD_RING_CAP;
+            self.lcd_count += 1;
+        }
+    }
+}
+
+struct ActiveWave {
+    buf_va: u64,
+    len_va: u64,
+    total_samples: u32,
+    drawn_cols: usize,
+}
+
+struct El0PeekCache {
+    vpn: u64,
+    pfn: u64,
+}
+
+impl El0PeekCache {
+    const fn new() -> Self {
+        Self { vpn: u64::MAX, pfn: 0 }
+    }
+
+    #[inline]
+    fn read_u8<M: GuestRam, S: Pl011Sink>(
+        &mut self,
+        bus: &mut VmAppleBus<M, S>,
+        cpu: &mut Cpu,
+        last_el0_ttbr0: u64,
+        va: u64,
+    ) -> Result<u8, MemFault> {
+        let vpn = va & !0x3FFF;
+        if vpn != self.vpn {
+            let saved = cpu.sys.ttbr0_el1;
+            if cpu.sys.ttbr0_el1 == 0 && last_el0_ttbr0 != 0 {
+                cpu.sys.ttbr0_el1 = last_el0_ttbr0;
+            }
+            let wr = walk_s1(bus, &cpu.sys, vpn, AccessType::Read, true, false);
+            cpu.sys.ttbr0_el1 = saved;
+            let wr = wr?;
+            self.vpn = vpn;
+            self.pfn = wr.pa & !0x3FFF;
+        }
+        bus.ram.peek_u8(self.pfn | (va & 0x3FFF))
+    }
+
+    fn read_i16<M: GuestRam, S: Pl011Sink>(
+        &mut self,
+        bus: &mut VmAppleBus<M, S>,
+        cpu: &mut Cpu,
+        last_el0_ttbr0: u64,
+        va: u64,
+    ) -> Result<i16, MemFault> {
+        let b0 = self.read_u8(bus, cpu, last_el0_ttbr0, va)?;
+        let b1 = self.read_u8(bus, cpu, last_el0_ttbr0, va.wrapping_add(1))?;
+        Ok(i16::from_le_bytes([b0, b1]))
+    }
+
+    fn read_u32<M: GuestRam, S: Pl011Sink>(
+        &mut self,
+        bus: &mut VmAppleBus<M, S>,
+        cpu: &mut Cpu,
+        last_el0_ttbr0: u64,
+        va: u64,
+    ) -> Result<u32, MemFault> {
+        let b0 = self.read_u8(bus, cpu, last_el0_ttbr0, va)?;
+        let b1 = self.read_u8(bus, cpu, last_el0_ttbr0, va.wrapping_add(1))?;
+        let b2 = self.read_u8(bus, cpu, last_el0_ttbr0, va.wrapping_add(2))?;
+        let b3 = self.read_u8(bus, cpu, last_el0_ttbr0, va.wrapping_add(3))?;
+        Ok(u32::from_le_bytes([b0, b1, b2, b3]))
+    }
+}
+
+fn update_wave_cols<M: GuestRam, S: Pl011Sink>(
+    lcd: &mut Console<'_>,
+    bus: &mut VmAppleBus<M, S>,
+    cpu: &mut Cpu,
+    last_el0_ttbr0: u64,
+    wave: &mut ActiveWave,
+    upto_col: usize,
+) {
+    let inner = display::W - 2;
+    let target = upto_col.min(inner);
+    if target <= wave.drawn_cols {
+        return;
+    }
+    let total = wave.total_samples.max(1) as u64;
+    let mut cache = El0PeekCache::new();
+    for col in (wave.drawn_cols + 1)..=target {
+        let s0 = (((col - 1) as u64) * total) / (inner as u64);
+        let s1 = ((((col as u64) * total) / (inner as u64)).max(s0 + 1)).min(total);
+        let span = (s1 - s0) as usize;
+        let stride = (span / 16).max(1);
+        let mut mn: i32 = 0;
+        let mut mx: i32 = 0;
+        let mut si = s0;
+        while si < s1 {
+            if let Ok(v) = cache.read_i16(bus, cpu, last_el0_ttbr0, wave.buf_va + si * 2) {
+                let vi = v as i32;
+                if vi < mn { mn = vi; }
+                if vi > mx { mx = vi; }
+            }
+            si += stride as u64;
+        }
+        let lo = ((mn * display::WAVE_AMP) / 26000) as i8;
+        let hi = ((mx * display::WAVE_AMP) / 26000) as i8;
+        lcd.wave_set_col(col, lo, hi);
+    }
+    wave.drawn_cols = target;
+    lcd.draw_wave_band();
+}
+
+fn verify_and_stream_audio<M: GuestRam, S: Pl011Sink>(
+    bus: &mut VmAppleBus<M, S>,
+    cpu: &mut Cpu,
+    last_el0_ttbr0: u64,
+    req: AudioDoorbell,
+) -> Result<u32, (u32, u32)> {
+    let nbytes = (req.samples as usize) * 2;
+    let mut cache = El0PeekCache::new();
+    let mut fnv: u32 = 0x811C_9DC5;
+    for i in 0..nbytes {
+        let b = cache.read_u8(bus, cpu, last_el0_ttbr0, req.va.wrapping_add(i as u64)).unwrap_or(0);
+        fnv ^= b as u32;
+        fnv = fnv.wrapping_mul(0x0100_0193);
+    }
+    if fnv != req.fnv32 {
+        return Err((req.fnv32, fnv));
+    }
+
+    let mut hdr = Line::new();
+    let _ = write!(
+        hdr,
+        "\r\n--- ESP32XNU_AUDIO_BEGIN rate=8000 samples={} fnv32=0x{:08x} ---\r\n",
+        req.samples, fnv
+    );
+    serial_write(&hdr.buf[..hdr.len]);
+
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut raw = [0u8; 57];
+    let mut out = [0u8; 78];
+    let mut pos = 0usize;
+    cache = El0PeekCache::new();
+    while pos < nbytes {
+        let chunk = (nbytes - pos).min(raw.len());
+        for j in 0..chunk {
+            raw[j] = cache
+                .read_u8(bus, cpu, last_el0_ttbr0, req.va.wrapping_add((pos + j) as u64))
+                .unwrap_or(0);
+        }
+        let mut o = 0usize;
+        let mut i = 0usize;
+        while i < chunk {
+            let b0 = raw[i] as u32;
+            let has1 = i + 1 < chunk;
+            let has2 = i + 2 < chunk;
+            let b1 = if has1 { raw[i + 1] as u32 } else { 0 };
+            let b2 = if has2 { raw[i + 2] as u32 } else { 0 };
+            let v = (b0 << 16) | (b1 << 8) | b2;
+            out[o] = B64[((v >> 18) & 0x3F) as usize];
+            out[o + 1] = B64[((v >> 12) & 0x3F) as usize];
+            out[o + 2] = if has1 { B64[((v >> 6) & 0x3F) as usize] } else { b'=' };
+            out[o + 3] = if has2 { B64[(v & 0x3F) as usize] } else { b'=' };
+            o += 4;
+            i += 3;
+        }
+        out[o] = b'\r';
+        out[o + 1] = b'\n';
+        serial_write(&out[..o + 2]);
+        pos += chunk;
+    }
+
+    let mut ftr = Line::new();
+    let _ = write!(ftr, "--- ESP32XNU_AUDIO_END fnv32=0x{:08x} ---\r\n", fnv);
+    serial_write(&ftr.buf[..ftr.len]);
+    Ok(fnv)
+}
+
+fn halt_step_error(lcd: &mut Console<'_>, step_num: u64, cpu: &Cpu, err: StepError) -> ! {
+    match err {
+        StepError::Memory(MemFault::ReadOnlyWrite { pa, size, val }) => {
+            let mut l1 = Line::new();
+            let _ = write!(l1, "ERR: FLASH RO WRITE @ {}", step_num);
+            let mut l2 = Line::new();
+            let _ = write!(l2, "PC=0x{:016X}", cpu.pc);
+            let mut l3 = Line::new();
+            let _ = write!(l3, "VA=0x{:016X}", cpu.last_mem_va);
+            let mut l4 = Line::new();
+            let _ = write!(l4, "PA=0x{:016X} sz={}", pa, size);
+            let mut l5 = Line::new();
+            let _ = write!(l5, "VAL=0x{:016X}", val);
+            halt_with_lcd(lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str(), l5.as_str()]);
+        }
+        StepError::Memory(MemFault::DecompressCorrupt { pa, expected, got }) => {
+            let mut l1 = Line::new();
+            let _ = write!(l1, "ERR: LZ4 CORRUPT @ {}", step_num);
+            let mut l2 = Line::new();
+            let _ = write!(l2, "PC=0x{:016X}", cpu.pc);
+            let mut l3 = Line::new();
+            let _ = write!(l3, "PA=0x{:016X}", pa);
+            let mut l4 = Line::new();
+            let _ = write!(l4, "EXP=0x{:016X}", expected);
+            let mut l5 = Line::new();
+            let _ = write!(l5, "GOT=0x{:016X}", got);
+            halt_with_lcd(lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str(), l5.as_str()]);
+        }
+        other => {
+            let mut l1 = Line::new();
+            let _ = write!(l1, "ERR: EXEC @ {}", step_num);
+            let mut l2 = Line::new();
+            let _ = write!(l2, "PC=0x{:016X}", cpu.pc);
+            let mut l3 = Line::new();
+            let _ = write!(l3, "VA=0x{:016X}", cpu.last_mem_va);
+            let mut l4 = Line::new();
+            let _ = write!(l4, "{:?}", other);
+            halt_with_lcd(lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str()]);
+        }
     }
 }
 
@@ -255,10 +545,14 @@ fn main() -> ! {
     let mut lcd = Console::new(spi, dc, rst, tx_buf);
     lcd.init();
 
-    log_and_show(&mut lcd, CYAN, "=== esp32-xnu 0.5.0 (XNU 25.5.0) ===");
+    log_and_show(&mut lcd, CYAN, "=== esp32-xnu 0.7.0 (XNU 25.5.0) ===");
     let mut line = Line::new();
-    let _ = write!(line, "fw={} lz4-PSRAM no-SD rst={:?}", env!("CARGO_PKG_VERSION"), reason);
+    let _ = write!(line, "fw={} lz4-PSRAM voice no-SD rst={:?}", env!("CARGO_PKG_VERSION"), reason);
     log_and_show(&mut lcd, WHITE, line.as_str());
+
+    // Non-blocking USB-Serial-JTAG RX for Phase-2 interactive shell input.
+    // TX remains on `esp_println::Printer::write_bytes` so unconnected hosts never stall.
+    let (mut usb_rx, _usb_tx) = UsbSerialJtag::new(peripherals.USB_DEVICE).split();
 
     // Initialize 8 MiB Octal PSRAM (explicit 40 MHz flash & RAM clock guardrail).
     let psram = Psram::new(
@@ -361,7 +655,7 @@ fn main() -> ! {
     );
     let hot_cap = ram.hot_cap;
     let pool_pages = ram.pool_total_pages;
-    let mut bus = Box::new(VmAppleBus::new(ram, SerialMirrorSink));
+    let mut bus = Box::new(VmAppleBus::new(ram, SerialMirrorSink::new()));
 
     line = Line::new();
     let _ = write!(
@@ -382,8 +676,8 @@ fn main() -> ! {
     };
     let mut hvc = ZeroHvcHandler;
 
-    log_and_show(&mut lcd, CYAN, "Booting XNU 25.5.0 -> hello...");
-    let progress_row = lcd.reserve_line(YELLOW, "0.0M/128.1M (0%) initializing...");
+    log_and_show(&mut lcd, CYAN, "Booting XNU 25.5.0 -> voice test...");
+    let progress_row = lcd.reserve_line(YELLOW, "0.0M/131.5M (0%) initializing...");
     let mem_row = lcd.reserve_line(YELLOW, "FRM 0+0/512p SW out=0 in=0");
 
     let t_wall = Instant::now();
@@ -391,14 +685,28 @@ fn main() -> ! {
     let mut emu_us: u64 = 0;
     let mut insns: u64 = 0;
     let mut chk_idx: usize = 0;
+    let mut inj_idx: usize = 0;
     let mut fiq_count: u64 = 0;
     let mut banner_shown = false;
     let mut vm_page_shown = false;
     let mut bsd_copy_shown = false;
+    let mut hello_shown = false;
+    let mut last_el0_ttbr0: u64 = 0;
+    let mut active_wave: Option<ActiveWave> = None;
+    let mut audio_verified: u32 = 0;
+    let mut last_audio_samples: u32 = 0;
+    let mut last_audio_fnv32: u32 = 0;
     let target_insns: u64 = xnu_layout::FINAL_BANNER_INSNS;
     let max_insns: u64 = target_insns.saturating_add(5_000_000);
 
+    // Phase 1: deterministic self-test (injects hello/help/uname/mem at fixed steps).
     loop {
+        while inj_idx < xnu_layout::INJECT_EVENTS.len()
+            && xnu_layout::INJECT_EVENTS[inj_idx].0 == insns
+        {
+            bus.uart.push_rx_bytes(xnu_layout::INJECT_EVENTS[inj_idx].1);
+            inj_idx += 1;
+        }
         if (cpu.el == 0 || (cpu.sys.daif & 0x40) == 0) && (cpu.sys.cntv_ctl_el0 & 3) == 1 {
             let fiq = bus.fiq_pending(&cpu.sys, timer.peek_cntvct(cpu.insns));
             if cpu.maybe_take_fiq(fiq) {
@@ -406,49 +714,68 @@ fn main() -> ! {
             }
         }
         if let Err(err) = cpu.step(&mut *bus, &mut timer, &mut hvc) {
-            let step_num = insns + 1;
-            match err {
-                StepError::Memory(MemFault::ReadOnlyWrite { pa, size, val }) => {
-                    let mut l1 = Line::new();
-                    let _ = write!(l1, "ERR: FLASH RO WRITE @ {}", step_num);
-                    let mut l2 = Line::new();
-                    let _ = write!(l2, "PC=0x{:016X}", cpu.pc);
-                    let mut l3 = Line::new();
-                    let _ = write!(l3, "VA=0x{:016X}", cpu.last_mem_va);
-                    let mut l4 = Line::new();
-                    let _ = write!(l4, "PA=0x{:016X} sz={}", pa, size);
-                    let mut l5 = Line::new();
-                    let _ = write!(l5, "VAL=0x{:016X}", val);
-                    halt_with_lcd(&mut lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str(), l5.as_str()]);
-                }
-                StepError::Memory(MemFault::DecompressCorrupt { pa, expected, got }) => {
-                    let mut l1 = Line::new();
-                    let _ = write!(l1, "ERR: LZ4 CORRUPT @ {}", step_num);
-                    let mut l2 = Line::new();
-                    let _ = write!(l2, "PC=0x{:016X}", cpu.pc);
-                    let mut l3 = Line::new();
-                    let _ = write!(l3, "PA=0x{:016X}", pa);
-                    let mut l4 = Line::new();
-                    let _ = write!(l4, "EXP=0x{:016X}", expected);
-                    let mut l5 = Line::new();
-                    let _ = write!(l5, "GOT=0x{:016X}", got);
-                    halt_with_lcd(&mut lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str(), l5.as_str()]);
-                }
-                other => {
-                    let mut l1 = Line::new();
-                    let _ = write!(l1, "ERR: EXEC @ {}", step_num);
-                    let mut l2 = Line::new();
-                    let _ = write!(l2, "PC=0x{:016X}", cpu.pc);
-                    let mut l3 = Line::new();
-                    let _ = write!(l3, "VA=0x{:016X}", cpu.last_mem_va);
-                    let mut l4 = Line::new();
-                    let _ = write!(l4, "{:?}", other);
-                    halt_with_lcd(&mut lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str()]);
-                }
-            }
+            halt_step_error(&mut lcd, insns + 1, &cpu, err);
         }
 
         insns += 1;
+
+        if cpu.el == 0 && cpu.sys.ttbr0_el1 != 0 {
+            last_el0_ttbr0 = cpu.sys.ttbr0_el1;
+        }
+        if let Some(st) = bus.uart.take_pending_audio_start() {
+            emu_us += t_seg.elapsed().as_micros();
+            lcd.wave_reset(CYAN);
+            active_wave = Some(ActiveWave {
+                buf_va: st.buf_va,
+                len_va: st.len_va,
+                total_samples: st.total_samples,
+                drawn_cols: 0,
+            });
+            t_seg = Instant::now();
+        }
+        if insns % 20_000 == 0 {
+            if let Some(w) = active_wave.as_mut() {
+                emu_us += t_seg.elapsed().as_micros();
+                let mut cache = El0PeekCache::new();
+                let cur_len = cache
+                    .read_u32(&mut *bus, &mut cpu, last_el0_ttbr0, w.len_va)
+                    .unwrap_or(0)
+                    .min(w.total_samples);
+                let target_col = (((cur_len as u64) * ((display::W - 2) as u64))
+                    / (w.total_samples.max(1) as u64)) as usize;
+                if target_col >= w.drawn_cols + 4 {
+                    update_wave_cols(&mut lcd, &mut *bus, &mut cpu, last_el0_ttbr0, w, target_col);
+                }
+                t_seg = Instant::now();
+            }
+        }
+        if let Some(req) = bus.uart.take_pending_audio() {
+            emu_us += t_seg.elapsed().as_micros();
+            if let Some(mut w) = active_wave.take() {
+                update_wave_cols(&mut lcd, &mut *bus, &mut cpu, last_el0_ttbr0, &mut w, display::W - 2);
+                lcd.wave_finish(GREEN);
+            }
+            match verify_and_stream_audio(&mut *bus, &mut cpu, last_el0_ttbr0, req) {
+                Ok(fnv) => {
+                    audio_verified += 1;
+                    last_audio_samples = req.samples;
+                    last_audio_fnv32 = fnv;
+                    let mut al = Line::new();
+                    let _ = write!(al, "AUDIO #{} OK n={} fnv=0x{:08X}", audio_verified, req.samples, fnv);
+                    log_serial_only(al.as_str());
+                }
+                Err((exp, got)) => {
+                    let mut l1 = Line::new();
+                    let _ = write!(l1, "ERR: AUDIO FNV32 @ {}", insns);
+                    let mut l2 = Line::new();
+                    let _ = write!(l2, "EXP=0x{:08X}", exp);
+                    let mut l3 = Line::new();
+                    let _ = write!(l3, "GOT=0x{:08X}", got);
+                    halt_with_lcd(&mut lcd, &[l1.as_str(), l2.as_str(), l3.as_str()]);
+                }
+            }
+            t_seg = Instant::now();
+        }
 
         if !banner_shown && bus.uart.banner_seen {
             emu_us += t_seg.elapsed().as_micros();
@@ -471,6 +798,14 @@ fn main() -> ! {
             bsd_copy_shown = true;
             if let Some(bsd_copy) = bus.uart.bsd_copy_str() {
                 lcd.print_wrapped(GREEN, bsd_copy);
+            }
+            t_seg = Instant::now();
+        }
+        if !hello_shown && bus.uart.hello_seen {
+            emu_us += t_seg.elapsed().as_micros();
+            hello_shown = true;
+            if let Some(hello) = bus.uart.hello_str() {
+                lcd.print_wrapped(GREEN, hello);
             }
             t_seg = Instant::now();
         }
@@ -548,17 +883,21 @@ fn main() -> ! {
             t_seg = Instant::now();
         }
 
-        if bus.uart.hello_seen {
+        if bus.uart.prompt_count >= xnu_layout::FINAL_PROMPT_COUNT {
             emu_us += t_seg.elapsed().as_micros();
             let wall_us = t_wall.elapsed().as_micros();
             let final_chk = cpu.reg_checksum();
             serial_write(b"\r\n");
             log_append_raw(b"\r\n");
 
-            if insns != xnu_layout::FINAL_BANNER_INSNS
+            if !bus.uart.hello_seen
+                || insns != xnu_layout::FINAL_BANNER_INSNS
                 || cpu.pc != xnu_layout::FINAL_BANNER_PC
                 || final_chk != xnu_layout::FINAL_BANNER_CHK
                 || chk_idx != xnu_layout::CHECKPOINTS.len()
+                || audio_verified != xnu_layout::EXPECTED_AUDIO_EVENTS
+                || last_audio_samples != xnu_layout::EXPECTED_AUDIO_SAMPLES
+                || last_audio_fnv32 != xnu_layout::EXPECTED_AUDIO_FNV32
             {
                 let mut l1 = Line::new();
                 let _ = write!(l1, "ERR: FINAL MISMATCH n={}", insns);
@@ -567,7 +906,7 @@ fn main() -> ! {
                 let mut l3 = Line::new();
                 let _ = write!(l3, "CHK=0x{:016X}", final_chk);
                 let mut l4 = Line::new();
-                let _ = write!(l4, "EXP=0x{:016X}", xnu_layout::FINAL_BANNER_CHK);
+                let _ = write!(l4, "AUD={}/0x{:08X}", audio_verified, last_audio_fnv32);
                 halt_with_lcd(&mut lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str()]);
             }
 
@@ -605,7 +944,7 @@ fn main() -> ! {
             log_serial_only(banner);
             log_serial_only(vm_page);
             log_serial_only(bsd_copy);
-            log_and_show_wrapped(&mut lcd, GREEN, hello);
+            log_serial_only(hello);
 
             line = Line::new();
             let _ = write!(
@@ -618,7 +957,11 @@ fn main() -> ! {
             log_and_show(&mut lcd, GREEN, line.as_str());
 
             line = Line::new();
-            let _ = write!(line, "FINAL pc=0x{:016X} chk=0x{:016X}", cpu.pc, final_chk);
+            let _ = write!(
+                line,
+                "FINAL pc=0x{:016X} chk=0x{:016X} prompts={} rx={}",
+                cpu.pc, final_chk, bus.uart.prompt_count, bus.uart.rx_popped
+            );
             log_serial_only(line.as_str());
 
             line = Line::new();
@@ -641,7 +984,6 @@ fn main() -> ! {
             );
             log_and_show(&mut lcd, WHITE, line.as_str());
 
-            // Detailed swap/verify stats on serial, compact summary on LCD.
             line = Line::new();
             let _ = write!(
                 line,
@@ -682,7 +1024,7 @@ fn main() -> ! {
             );
             log_and_show(&mut lcd, WHITE, line.as_str());
 
-            log_and_show(&mut lcd, GREEN, "PASS (power-cycle 3x to confirm)");
+            log_and_show(&mut lcd, GREEN, "PASS -> INTERACTIVE");
             break;
         }
 
@@ -695,10 +1037,129 @@ fn main() -> ! {
         }
     }
 
+    // Emit one complete Phase-1 capture bundle (serial log + lossless LCD dump).
+    dump_boot_log();
+    lcd.dump_rle_serial(serial_write);
+
+    // Phase 2: live interactive shell (USB-Serial-JTAG RX -> PL011 RX; PL011 TX -> serial + LCD).
+    serial_write(b"\r\n--- INTERACTIVE READY (type: hello, help, uname, mem, say <romaji>) ---\r\n> ");
+    lcd.print_line(CYAN, "INTERACTIVE READY");
+    lcd.put_bytes(GREEN, b"> ");
+
+    bus.sink.log_to_boot = false;
+    bus.sink.capture_lcd = true;
+
+    let mut rx_tmp = [0u8; 64];
+    let mut lcd_tmp = [0u8; LCD_RING_CAP];
+    // Flush any stray bytes received during the Phase-1 self-test.
+    while usb_rx.drain_rx_fifo(&mut rx_tmp) > 0 {}
+
     let delay = Delay::new();
+    let mut live_steps: u64 = 0;
+
     loop {
-        dump_boot_log();
-        lcd.dump_rle_serial(serial_write);
-        delay.delay_millis(10_000);
+        if (live_steps & 0x3FF) == 0 {
+            let rx_n = usb_rx.drain_rx_fifo(&mut rx_tmp);
+            if rx_n > 0 {
+                bus.uart.push_rx_bytes(&rx_tmp[..rx_n]);
+            }
+            let lcd_n = bus.sink.drain_lcd(&mut lcd_tmp);
+            if lcd_n > 0 {
+                lcd.put_bytes(GREEN, &lcd_tmp[..lcd_n]);
+            }
+        }
+
+        // Phase-2 idle fast-forward: pause briefly (1 ms polling) and advance virtual timer
+        // directly to the next `serial_keyboard_poll` deadline when XNU enters `machine_idle`.
+        if cpu.el == 1
+            && cpu.pc == MACHINE_IDLE_PC
+            && (cpu.sys.cntv_ctl_el0 & 3) == 1
+        {
+            let now = timer.peek_cntvct(cpu.insns);
+            if !cpu.sys.vtimer_istatus(now)
+                && cpu.sys.cntv_cval_el0 > now
+                && cpu.sys.cntv_cval_el0 - now <= 2_000_000
+            {
+                let rx_n = usb_rx.drain_rx_fifo(&mut rx_tmp);
+                if rx_n > 0 {
+                    bus.uart.push_rx_bytes(&rx_tmp[..rx_n]);
+                }
+                let lcd_n = bus.sink.drain_lcd(&mut lcd_tmp);
+                if lcd_n > 0 {
+                    lcd.put_bytes(GREEN, &lcd_tmp[..lcd_n]);
+                }
+                if bus.uart.rx_empty() {
+                    let wait_start = Instant::now();
+                    while wait_start.elapsed().as_millis() < 16 {
+                        delay.delay_millis(1);
+                        let n = usb_rx.drain_rx_fifo(&mut rx_tmp);
+                        if n > 0 {
+                            bus.uart.push_rx_bytes(&rx_tmp[..n]);
+                            break;
+                        }
+                    }
+                }
+                timer.advance_to(cpu.sys.cntv_cval_el0, cpu.insns);
+            }
+        }
+
+        if (cpu.el == 0 || (cpu.sys.daif & 0x40) == 0) && (cpu.sys.cntv_ctl_el0 & 3) == 1 {
+            let fiq = bus.fiq_pending(&cpu.sys, timer.peek_cntvct(cpu.insns));
+            if cpu.maybe_take_fiq(fiq) {
+                fiq_count += 1;
+            }
+        }
+        if let Err(err) = cpu.step(&mut *bus, &mut timer, &mut hvc) {
+            halt_step_error(&mut lcd, insns + 1, &cpu, err);
+        }
+        insns += 1;
+        live_steps += 1;
+
+        if cpu.el == 0 && cpu.sys.ttbr0_el1 != 0 {
+            last_el0_ttbr0 = cpu.sys.ttbr0_el1;
+        }
+        if let Some(st) = bus.uart.take_pending_audio_start() {
+            // Flush all pending reply text onto the LCD BEFORE speech synthesis begins.
+            let lcd_n = bus.sink.drain_lcd(&mut lcd_tmp);
+            if lcd_n > 0 {
+                lcd.put_bytes(GREEN, &lcd_tmp[..lcd_n]);
+            }
+            lcd.wave_reset(CYAN);
+            active_wave = Some(ActiveWave {
+                buf_va: st.buf_va,
+                len_va: st.len_va,
+                total_samples: st.total_samples,
+                drawn_cols: 0,
+            });
+        }
+        if (live_steps & 0x4FFF) == 0 {
+            if let Some(w) = active_wave.as_mut() {
+                let mut cache = El0PeekCache::new();
+                let cur_len = cache
+                    .read_u32(&mut *bus, &mut cpu, last_el0_ttbr0, w.len_va)
+                    .unwrap_or(0)
+                    .min(w.total_samples);
+                let target_col = (((cur_len as u64) * ((display::W - 2) as u64))
+                    / (w.total_samples.max(1) as u64)) as usize;
+                if target_col >= w.drawn_cols + 4 {
+                    update_wave_cols(&mut lcd, &mut *bus, &mut cpu, last_el0_ttbr0, w, target_col);
+                }
+            }
+        }
+        if let Some(req) = bus.uart.take_pending_audio() {
+            let lcd_n = bus.sink.drain_lcd(&mut lcd_tmp);
+            if lcd_n > 0 {
+                lcd.put_bytes(GREEN, &lcd_tmp[..lcd_n]);
+            }
+            if let Some(mut w) = active_wave.take() {
+                update_wave_cols(&mut lcd, &mut *bus, &mut cpu, last_el0_ttbr0, &mut w, display::W - 2);
+                lcd.wave_finish(GREEN);
+            }
+            if let Err((exp, got)) = verify_and_stream_audio(&mut *bus, &mut cpu, last_el0_ttbr0, req) {
+                let mut e = Line::new();
+                let _ = write!(e, "ERR: AUDIO FNV32 exp=0x{:08X} got=0x{:08X}", exp, got);
+                log_and_show(&mut lcd, RED, e.as_str());
+            }
+        }
     }
 }

@@ -10,8 +10,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use aarch64_core::{Cpu, MemFault, StepError, TimerSource, VirtualTimer, ZeroHvcHandler};
+use aarch64_core::mmu::{walk_s1, AccessType};
 use vmapple_machine::lz4;
-use vmapple_machine::pl011::Pl011Sink;
+use vmapple_machine::pl011::{self, Pl011Sink};
 use vmapple_machine::{CompressedMeta, CompressedSparseRam, GuestRam, SparseBootRam, VmAppleBus};
 
 const TRACE_REC_SIZE: usize = 272;
@@ -520,6 +521,7 @@ fn run_analyze_mem(meas_dir: &PathBuf, max_insns: u64, stop_at: StopAt, dump_sit
             StopAt::VmPage => bus.uart.vm_page_seen,
             StopAt::Bsd => bus.uart.bsd_copy_seen,
             StopAt::Hello => bus.uart.hello_seen,
+            StopAt::Prompts(n) => bus.uart.prompt_count >= n,
         };
         if done {
             final_insns = step + 1;
@@ -1068,6 +1070,7 @@ enum StopAt {
     VmPage,
     Bsd,
     Hello,
+    Prompts(u32),
 }
 
 fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool, stop_at: StopAt) -> ExitCode {
@@ -1099,6 +1102,8 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool, stop_a
     let mut pac_masked_diffs = 0u64;
     let mut lockstep_fiqs = 0u64;
     let mut pacga_synced = 0u64;
+    let mut uart_fr_synced = 0u64;
+    let mut uart_rx_bytes: Vec<u8> = Vec::new();
 
     loop {
         if reader.read_exact(&mut next_raw).is_err() {
@@ -1134,10 +1139,29 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool, stop_a
             }
         }
 
+        let prev_io_r = bus.io_reads;
         if let Err(err) = cpu.step_with_opcode(cur.opcode, &mut bus, &mut timer, &mut hvc) {
             eprintln!("=== EXEC ERROR at step {steps}: PC=0x{:016x} opcode=0x{:08x} err={err:?} ===", cur.pc, cur.opcode);
             dump_mismatch(steps, &cur, &next, cpu.pc, cpu.sp, cpu.pstate(), &cpu.x, mask_pac);
             return ExitCode::FAILURE;
+        }
+
+        // Sync live PL011 RX reads (UARTFR/UARTDR) from QEMU trace when running interactive commands.
+        if matches!(stop_at, StopAt::Prompts(_)) && bus.io_reads > prev_io_r && !cpu.last_mem_is_write {
+            if let Ok(pa) = cpu.translate(&mut bus, cpu.last_mem_va) {
+                let rd = (cur.opcode & 0x1F) as usize;
+                if rd < 31 && cpu.x[rd] != next.x[rd] {
+                    if pa == 0x0900_0018 && (cpu.x[rd] ^ next.x[rd]) == 0x10 {
+                        // UARTFR RXFE bit differs because external serial input arrived in QEMU.
+                        cpu.x[rd] = next.x[rd];
+                        uart_fr_synced += 1;
+                    } else if pa == 0x0900_0000 && (next.x[rd] & !0xFF) == 0 && cpu.x[rd] == 0 {
+                        // UARTDR received byte from external serial input in QEMU.
+                        uart_rx_bytes.push(next.x[rd] as u8);
+                        cpu.x[rd] = next.x[rd];
+                    }
+                }
+            }
         }
 
         // `pacga` uses an IMPDEF hash in QEMU (`pauth-impdef=on`) vs Plan A's non-zero hash
@@ -1220,7 +1244,8 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool, stop_a
     let elapsed = t0.elapsed().as_secs_f64();
     let denom = if is_stream { steps.to_string() } else { total_recs.saturating_sub(1).to_string() };
     println!(
-        "LOCKSTEP PASS: {steps} / {denom} instructions matched 100% (mask_pac={mask_pac}, pac_masked_diffs={pac_masked_diffs}, pacga_synced={pacga_synced}, fiqs={lockstep_fiqs}) in {elapsed:.3}s ({:.2} MIPS)",
+        "LOCKSTEP PASS: {steps} / {denom} instructions matched 100% (mask_pac={mask_pac}, pac_masked_diffs={pac_masked_diffs}, pacga_synced={pacga_synced}, fiqs={lockstep_fiqs}, uart_fr_synced={uart_fr_synced}, uart_rx={:?}) in {elapsed:.3}s ({:.2} MIPS)",
+        String::from_utf8_lossy(&uart_rx_bytes),
         (steps as f64) / elapsed / 1e6
     );
     if let Some(banner) = bus.uart.banner_str() {
@@ -1229,7 +1254,7 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool, stop_a
         eprintln!("WARNING: banner line not observed on PL011!");
         return ExitCode::FAILURE;
     }
-    if stop_at == StopAt::VmPage || stop_at == StopAt::Bsd || stop_at == StopAt::Hello {
+    if matches!(stop_at, StopAt::VmPage | StopAt::Bsd | StopAt::Hello | StopAt::Prompts(_)) {
         if let Some(vm_page) = bus.uart.vm_page_str() {
             println!("VM_PAGE: {vm_page}");
         } else {
@@ -1237,7 +1262,7 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool, stop_a
             return ExitCode::FAILURE;
         }
     }
-    if stop_at == StopAt::Bsd || stop_at == StopAt::Hello {
+    if matches!(stop_at, StopAt::Bsd | StopAt::Hello | StopAt::Prompts(_)) {
         if let Some(bsd_copy) = bus.uart.bsd_copy_str() {
             println!("BSD_COPY: {bsd_copy}");
         } else {
@@ -1245,12 +1270,41 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool, stop_a
             return ExitCode::FAILURE;
         }
     }
-    if stop_at == StopAt::Hello {
+    if matches!(stop_at, StopAt::Hello | StopAt::Prompts(_)) {
         if let Some(hello) = bus.uart.hello_str() {
             println!("HELLO: {hello}");
         } else {
             eprintln!("WARNING: hello from haruka_apps line not observed on PL011!");
             return ExitCode::FAILURE;
+        }
+    }
+    if let StopAt::Prompts(need) = stop_at {
+        let tx = String::from_utf8_lossy(&bus.sink.bytes);
+        println!("PROMPTS: {} (need {need})", bus.uart.prompt_count);
+        if bus.uart.prompt_count < need {
+            eprintln!("WARNING: prompt_count {} < {need}", bus.uart.prompt_count);
+            return ExitCode::FAILURE;
+        }
+        for needle in [
+            "hello, haruka_apps. I am Darwin 25.5.0 on ESP32-S3.",
+            "commands: hello, help, uname, mem, say <romaji>",
+            "Darwin 25.5.0",
+            "free: not available",
+            "total: 49152 KiB",
+            "usermem: ",
+        ] {
+            if !tx.contains(needle) {
+                eprintln!("WARNING: expected shell output missing: {needle}");
+                return ExitCode::FAILURE;
+            }
+        }
+        println!("SHELL OUTPUTS VERIFIED");
+        if bus.uart.audio_events > 0 {
+            if !tx.contains(",21120,5a83f922\x07") {
+                eprintln!("WARNING: expected hello audio doorbell missing in lockstep TX");
+                return ExitCode::FAILURE;
+            }
+            println!("AUDIO DOORBELLS VERIFIED (events={})", bus.uart.audio_events);
         }
     }
     ExitCode::SUCCESS
@@ -1271,6 +1325,9 @@ fn emit_s3_config(
     final_pc: u64,
     final_chk: u64,
     hot_frames: usize,
+    inject_events: &[(u64, Vec<u8>)],
+    final_prompt_count: u32,
+    audio_info: (u32, u32, u32),
 ) {
     let magic_off = 0x4000usize;
     let magic_val = u32::from_le_bytes(img[magic_off..magic_off + 4].try_into().unwrap());
@@ -1319,9 +1376,51 @@ fn emit_s3_config(
     if hot_frames > 0 {
         s.push_str(&format!("pub const HOT_FRAMES: usize = {hot_frames};\n"));
     }
+    if final_prompt_count > 0 {
+        s.push_str(&format!("pub const FINAL_PROMPT_COUNT: u32 = {final_prompt_count};\n"));
+    }
+    if audio_info.0 > 0 {
+        s.push_str(&format!("pub const EXPECTED_AUDIO_EVENTS: u32 = {};\n", audio_info.0));
+        s.push_str(&format!("pub const EXPECTED_AUDIO_SAMPLES: u32 = {};\n", audio_info.1));
+        s.push_str(&format!("pub const EXPECTED_AUDIO_FNV32: u32 = 0x{:08X};\n", audio_info.2));
+    }
+    if !inject_events.is_empty() {
+        s.push_str("pub const INJECT_EVENTS: &[(u64, &[u8])] = &[\n");
+        for (st, bytes) in inject_events {
+            let lit: Vec<String> = bytes.iter().map(|b| format!("0x{b:02X}")).collect();
+            s.push_str(&format!("    ({st}, &[{}]),\n", lit.join(", ")));
+        }
+        s.push_str("];\n");
+    }
 
     fs::write(out_path, s).expect("write s3 config");
     println!("EMITTED S3 CONFIG: {} ({} RO ranges, {} checkpoints)", out_path.display(), ro_ranges.len(), checkpoints.len());
+}
+
+fn write_wav_file(path: &PathBuf, pcm_bytes: &[u8], sample_rate: u32) {
+    let data_bytes = pcm_bytes.len() as u32;
+    let riff_size = 36u32.wrapping_add(data_bytes);
+    let byte_rate = sample_rate * 2;
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    hdr[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&2u16.to_le_bytes()); // block align
+    hdr[34..36].copy_from_slice(&16u16.to_le_bytes()); // bits per sample
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut f = File::create(path).expect("create wav file");
+    f.write_all(&hdr).expect("write wav header");
+    f.write_all(pcm_bytes).expect("write wav pcm");
 }
 
 fn boot_loop<M: GuestRam>(
@@ -1331,7 +1430,13 @@ fn boot_loop<M: GuestRam>(
     max_insns: u64,
     checkpoint_interval: u64,
     stop_at: StopAt,
-) -> Result<(u64, u64, u64, Vec<(u64, u64, u64)>, f64), ExitCode> {
+    inject_events: &[(u64, Vec<u8>)],
+    auto_cmds: &[Vec<u8>],
+    auto_delay: u64,
+    idle_probe: u64,
+    idle_opt_after_prompt: u32,
+    wav_dir: Option<&PathBuf>,
+) -> Result<(u64, u64, u64, Vec<(u64, u64, u64)>, f64, Vec<(u64, Vec<u8>)>, (u32, u32, u32)), ExitCode> {
     let mut cpu = Cpu::new();
     cpu.pc = entry_pa;
     cpu.x[0] = boot_args_pa;
@@ -1343,28 +1448,127 @@ fn boot_loop<M: GuestRam>(
     };
     let mut hvc = ZeroHvcHandler;
     let mut checkpoints = Vec::new();
+    let mut fired_inject = 0usize;
+    let mut recorded_inject: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut next_auto_idx = 0usize;
+    let mut pending_auto_step: Option<u64> = None;
+    let mut last_prompt_seen = 0u32;
+    let mut idle_target: Option<u64> = None;
+    let mut idle_start_vct = 0u64;
+    let mut idle_start_tx = 0u64;
+    let mut idle_wfi_count = 0u64;
+    let mut idle_fast_forwards = 0u64;
 
     let t0 = Instant::now();
     let mut fiq_count = 0u64;
+    let mut first_char_inj: Option<(u64, u8)> = None;
+    let mut first_char_tx_baseline = 0u64;
+    let mut enter_inj: Option<u64> = None;
+    let mut enter_prompt_base = 0u32;
+    let mut cmd_latencies: Vec<(String, u64)> = Vec::new();
+    let mut last_cmd_label = String::new();
+    let mut last_cmd_tx_len = 0usize;
+    let mut last_el0_ttbr0: u64 = 0;
+    let mut audio_idx: u32 = 0;
+    let mut last_audio_samples: u32 = 0;
+    let mut last_audio_fnv32: u32 = 0;
+
     for step in 0..max_insns {
+        let cur_step = step + 1;
+        // Fixed-step scripted input injection (used for deterministic PC/S3 lockstep).
+        while fired_inject < inject_events.len() && inject_events[fired_inject].0 == step {
+            let bytes = &inject_events[fired_inject].1;
+            bus.uart.push_rx_bytes(bytes);
+            if bytes.len() == 1 && bytes[0] != b'\n' && bytes[0] != b'\r' {
+                first_char_inj = Some((step, bytes[0]));
+                first_char_tx_baseline = bus.uart.tx_bytes;
+            }
+            if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+                enter_inj = Some(step);
+                enter_prompt_base = bus.uart.prompt_count;
+                let lbl = String::from_utf8_lossy(bytes).trim().to_string();
+                last_cmd_label = if lbl.is_empty() { "<enter>".to_string() } else { lbl };
+                last_cmd_tx_len = bus.sink.bytes.len();
+            }
+            eprintln!("\n[inject @ {step}] {:?}", String::from_utf8_lossy(bytes));
+            fired_inject += 1;
+        }
+        // Auto-script mode: wait for each "> " prompt, then inject next command after `auto_delay`.
+        if bus.uart.prompt_count > last_prompt_seen {
+            if let Some(es) = enter_inj.take() {
+                if bus.uart.prompt_count > enter_prompt_base {
+                    let lat = step - es;
+                    cmd_latencies.push((last_cmd_label.clone(), lat));
+                    eprintln!("[latency] cmd='{}' enter->prompt = {} insns (est {:.2}s @193572 ips)", last_cmd_label, lat, lat as f64 / 193_572.0);
+                }
+            }
+            eprintln!("[prompt #{} @ {step}] vct={} fiqs={fiq_count} rx_pop={}", bus.uart.prompt_count, timer.peek_cntvct(cpu.insns), bus.uart.rx_popped);
+            last_prompt_seen = bus.uart.prompt_count;
+            if next_auto_idx < auto_cmds.len() {
+                pending_auto_step = Some(step + auto_delay);
+            }
+        }
+        if let Some(target) = pending_auto_step {
+            if step == target {
+                let bytes = auto_cmds[next_auto_idx].clone();
+                bus.uart.push_rx_bytes(&bytes);
+                recorded_inject.push((step, bytes.clone()));
+                eprintln!("\n[auto-inject @ {step}] {:?}", String::from_utf8_lossy(&bytes));
+                if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+                    enter_inj = Some(step);
+                    enter_prompt_base = bus.uart.prompt_count;
+                    last_cmd_label = String::from_utf8_lossy(&bytes).trim().to_string();
+                }
+                next_auto_idx += 1;
+                pending_auto_step = None;
+            }
+        }
+
+        // Optional Phase-2 interactive idle fast-forward: jump virtual timer to next vtimer
+        // deadline when XNU spins in _cpu_idle (MRS *, ISR_EL1 / WFE / WFI).
+        if idle_opt_after_prompt > 0
+            && bus.uart.prompt_count >= idle_opt_after_prompt
+            && cpu.el == 1
+            && (cpu.sys.cntv_ctl_el0 & 3) == 1
+        {
+            let now = timer.peek_cntvct(cpu.insns);
+            let rem = cpu.sys.cntv_cval_el0.saturating_sub(now);
+            if !cpu.sys.vtimer_istatus(now)
+                && cpu.sys.cntv_cval_el0 > now
+                && rem <= 2_000_000
+                && cpu.pc == 0xFFFF_FE00_0746_A4CC
+            {
+                if idle_fast_forwards < 5 {
+                    eprintln!("[idle_ff #{} @ {step}] pc=0x{:016x} daif=0x{:x} rem={rem}", idle_fast_forwards + 1, cpu.pc, cpu.sys.daif);
+                }
+                timer.advance_to(cpu.sys.cntv_cval_el0, cpu.insns);
+                idle_fast_forwards += 1;
+            }
+        }
+
         let fiq = bus.fiq_pending(&cpu.sys, timer.peek_cntvct(cpu.insns));
         if cpu.maybe_take_fiq(fiq) {
             fiq_count += 1;
+        }
+        if idle_target.is_some() {
+            if let Ok(pa) = cpu.translate(bus, cpu.pc) {
+                if bus.ram.read_u32(pa).ok() == Some(0xD503_207F) {
+                    idle_wfi_count += 1;
+                }
+            }
         }
         if let Err(err) = cpu.step(bus, &mut timer, &mut hvc) {
             match err {
                 StepError::Memory(MemFault::ReadOnlyWrite { pa, size, val }) => {
                     eprintln!(
-                        "\nBOOT RO WRITE FAULT at step {}: PC=0x{:016x} VA=0x{:016x} PA=0x{pa:016x} size={size} val=0x{val:016x}",
-                        step + 1,
+                        "\nBOOT RO WRITE FAULT at step {cur_step}: PC=0x{:016x} VA=0x{:016x} PA=0x{pa:016x} size={size} val=0x{val:016x}",
                         cpu.pc,
                         cpu.last_mem_va
                     );
                 }
                 other => {
                     eprintln!(
-                        "\nBOOT ERROR at step {}: PC=0x{:016x} VA=0x{:016x} err={other:?}",
-                        step + 1,
+                        "\nBOOT ERROR at step {cur_step}: PC=0x{:016x} VA=0x{:016x} err={other:?}",
                         cpu.pc,
                         cpu.last_mem_va
                     );
@@ -1372,26 +1576,131 @@ fn boot_loop<M: GuestRam>(
             }
             return Err(ExitCode::FAILURE);
         }
-        let insns = step + 1;
+        if let Some((cs, ch)) = first_char_inj {
+            if bus.uart.tx_bytes > first_char_tx_baseline {
+                eprintln!("[latency] char '{}' echo = {} insns (est {:.2}s @193572 ips)", ch as char, cur_step - cs, (cur_step - cs) as f64 / 193_572.0);
+                first_char_inj = None;
+            }
+        }
+        if cpu.el == 0 && cpu.sys.ttbr0_el1 != 0 {
+            last_el0_ttbr0 = cpu.sys.ttbr0_el1;
+        }
+        if let Some(st) = bus.uart.take_pending_audio_start() {
+            eprintln!(
+                "\n[audio-start @ {cur_step}] buf=0x{:016x} len_va=0x{:016x} total_samples={}",
+                st.buf_va, st.len_va, st.total_samples
+            );
+        }
+        if let Some(req) = bus.uart.take_pending_audio() {
+            let nbytes = (req.samples as usize) * 2;
+            let mut pcm = vec![0u8; nbytes];
+            let saved_ttbr0 = cpu.sys.ttbr0_el1;
+            if cpu.sys.ttbr0_el1 == 0 && last_el0_ttbr0 != 0 {
+                cpu.sys.ttbr0_el1 = last_el0_ttbr0;
+            }
+            let mut cached_vpn = u64::MAX;
+            let mut cached_pfn = 0u64;
+            let mut dma_ok = true;
+            for (bi, slot) in pcm.iter_mut().enumerate() {
+                let va = req.va.wrapping_add(bi as u64);
+                let vpn = va & !0x3FFF;
+                if vpn != cached_vpn {
+                    let wr = match walk_s1(bus, &cpu.sys, vpn, AccessType::Read, true, false) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("\n[audio] DMA translate failed va=0x{va:016x} ttbr0=0x{:016x}: {e:?}", cpu.sys.ttbr0_el1);
+                            dma_ok = false;
+                            break;
+                        }
+                    };
+                    cached_vpn = vpn;
+                    cached_pfn = wr.pa & !0x3FFF;
+                }
+                let pa = cached_pfn | (va & 0x3FFF);
+                *slot = match bus.ram.peek_u8(pa) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("\n[audio] DMA peek failed pa=0x{pa:016x}: {e:?}");
+                        dma_ok = false;
+                        break;
+                    }
+                };
+            }
+            cpu.sys.ttbr0_el1 = saved_ttbr0;
+            if !dma_ok {
+                return Err(ExitCode::FAILURE);
+            }
+            let got_fnv = pl011::fnv1a_32(&pcm);
+            if got_fnv != req.fnv32 {
+                eprintln!(
+                    "\n[audio] FNV32 MISMATCH @ {cur_step}: va=0x{:016x} samples={} exp=0x{:08x} got=0x{:08x}",
+                    req.va, req.samples, req.fnv32, got_fnv
+                );
+                return Err(ExitCode::FAILURE);
+            }
+            audio_idx += 1;
+            last_audio_samples = req.samples;
+            last_audio_fnv32 = got_fnv;
+            let dur_s = (req.samples as f64) / 8000.0;
+            let cmd_insns = enter_inj.map(|es| cur_step.saturating_sub(es));
+            if let Some(ci) = cmd_insns {
+                let ips_per_s = (ci as f64) / dur_s.max(0.001);
+                let s3_s_per_s = ips_per_s / 193_572.0;
+                eprintln!(
+                    "\n[audio #{audio_idx} @ {cur_step}] va=0x{:016x} samples={} ({dur_s:.3}s) fnv32=0x{got_fnv:08x} VERIFY=OK cmd_insns={ci} insns_per_audio_s={ips_per_s:.0} est_s3_s_per_s={s3_s_per_s:.2}s",
+                    req.va, req.samples
+                );
+            } else {
+                eprintln!(
+                    "\n[audio #{audio_idx} @ {cur_step}] va=0x{:016x} samples={} ({dur_s:.3}s) fnv32=0x{got_fnv:08x} VERIFY=OK",
+                    req.va, req.samples
+                );
+            }
+            if let Some(dir) = wav_dir {
+                let out_wav = dir.join(format!("audio_{audio_idx:02}.wav"));
+                write_wav_file(&out_wav, &pcm, 8000);
+                eprintln!("[audio #{audio_idx}] wrote {}", out_wav.display());
+            }
+        }
+        let insns = cur_step;
         if checkpoint_interval > 0 && insns % checkpoint_interval == 0 {
             let chk = cpu.reg_checksum();
             checkpoints.push((insns, cpu.pc, chk));
             println!("CHK step={insns} pc=0x{:016x} chk=0x{chk:016x}", cpu.pc);
         }
+        let _ = last_cmd_tx_len;
         let done = match stop_at {
             StopAt::Banner => bus.uart.banner_seen,
             StopAt::VmPage => bus.uart.vm_page_seen,
             StopAt::Bsd => bus.uart.bsd_copy_seen,
             StopAt::Hello => bus.uart.hello_seen,
+            StopAt::Prompts(n) => bus.uart.prompt_count >= n,
         };
         if done {
+            if idle_probe > 0 && idle_target.is_none() {
+                idle_target = Some(insns + idle_probe);
+                idle_start_vct = timer.peek_cntvct(cpu.insns);
+                idle_start_tx = bus.uart.tx_bytes;
+                eprintln!("[idle_probe] start @ {insns} vct={idle_start_vct} rx_pop={}", bus.uart.rx_popped);
+            }
+            if let Some(it) = idle_target {
+                if insns < it {
+                    continue;
+                }
+                let dvct = timer.peek_cntvct(cpu.insns).saturating_sub(idle_start_vct);
+                let dtx = bus.uart.tx_bytes.saturating_sub(idle_start_tx);
+                eprintln!(
+                    "[idle_probe] end @ {insns} delta_insns={idle_probe} wf_count={idle_wfi_count} delta_vct={dvct} ({:.2}s virtual @62.5MHz) delta_tx={dtx}B",
+                    dvct as f64 / 62_500_000.0
+                );
+            }
             let elapsed = t0.elapsed().as_secs_f64();
             let final_chk = cpu.reg_checksum();
-            eprintln!("[boot] fiqs={fiq_count}");
-            return Ok((insns, cpu.pc, final_chk, checkpoints, elapsed));
+            eprintln!("[boot] fiqs={fiq_count} prompts={} rx_popped={} idle_ff={idle_fast_forwards}", bus.uart.prompt_count, bus.uart.rx_popped);
+            return Ok((insns, cpu.pc, final_chk, checkpoints, elapsed, recorded_inject, (audio_idx, last_audio_samples, last_audio_fnv32)));
         }
     }
-    eprintln!("\nBOOT TIMEOUT: reached max_insns={max_insns} without target line");
+    eprintln!("\nBOOT TIMEOUT: reached max_insns={max_insns} without target line (prompts={} rx_pop={})", bus.uart.prompt_count, bus.uart.rx_popped);
     Err(ExitCode::FAILURE)
 }
 
@@ -1463,6 +1772,12 @@ fn run_boot(
     dump_pages: Option<&PathBuf>,
     sparse_pool_mb: usize,
     stop_at: StopAt,
+    inject_events: &[(u64, Vec<u8>)],
+    auto_cmds: &[Vec<u8>],
+    auto_delay: u64,
+    idle_probe: u64,
+    idle_opt_after_prompt: u32,
+    wav_dir: Option<&PathBuf>,
 ) -> ExitCode {
     let layout_txt = fs::read_to_string(meas_dir.join("layout.json")).expect("read layout.json");
     let ram_base = json_u64(&layout_txt, "ram_base");
@@ -1474,12 +1789,12 @@ fn run_boot(
     let ro_ranges = parse_immutable_ro_ranges(&layout_txt);
     let img = fs::read(meas_dir.join("kernel_mem.bin")).expect("read kernel_mem.bin");
 
-    let (insns, final_pc, final_chk, checkpoints, elapsed, io_r, io_w, tx_bytes, banner, vm_page, bsd_copy, hello) = if compressed {
+    let (insns, final_pc, final_chk, checkpoints, elapsed, recorded_inj, audio_info, io_r, io_w, tx_bytes, banner, vm_page, bsd_copy, hello) = if compressed {
         let mut psram_pool = vec![0u8; sparse_pool_mb * 1024 * 1024];
         let mut meta = Box::new(CompressedMeta::zeroed());
         let ram = CompressedSparseRam::new(ram_base, ram_size, phys_base, &img, &ro_ranges, &mut psram_pool, &mut meta, hot_frames);
         let mut bus = VmAppleBus::new(ram, StdoutSink { bytes: Vec::new(), echo: true });
-        let Ok((insns, fpc, fchk, chks, el)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval, stop_at) else {
+        let Ok((insns, fpc, fchk, chks, el, rec, ainfo)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval, stop_at, inject_events, auto_cmds, auto_delay, idle_probe, idle_opt_after_prompt, wav_dir) else {
             return ExitCode::FAILURE;
         };
         println!(
@@ -1514,12 +1829,12 @@ fn run_boot(
         let vm_page = bus.uart.vm_page_str().unwrap_or("").to_string();
         let bsd_copy = bus.uart.bsd_copy_str().unwrap_or("").to_string();
         let hello = bus.uart.hello_str().unwrap_or("").to_string();
-        (insns, fpc, fchk, chks, el, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner, vm_page, bsd_copy, hello)
+        (insns, fpc, fchk, chks, el, rec, ainfo, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner, vm_page, bsd_copy, hello)
     } else if sparse {
         let mut psram_pool = vec![0u8; sparse_pool_mb * 1024 * 1024];
         let ram = SparseBootRam::new(ram_base, ram_size, phys_base, &img, &ro_ranges, &mut psram_pool);
         let mut bus = VmAppleBus::new(ram, StdoutSink { bytes: Vec::new(), echo: true });
-        let Ok((insns, fpc, fchk, chks, el)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval, stop_at) else {
+        let Ok((insns, fpc, fchk, chks, el, rec, ainfo)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval, stop_at, inject_events, auto_cmds, auto_delay, idle_probe, idle_opt_after_prompt, wav_dir) else {
             return ExitCode::FAILURE;
         };
         println!(
@@ -1538,19 +1853,19 @@ fn run_boot(
         let vm_page = bus.uart.vm_page_str().unwrap_or("").to_string();
         let bsd_copy = bus.uart.bsd_copy_str().unwrap_or("").to_string();
         let hello = bus.uart.hello_str().unwrap_or("").to_string();
-        (insns, fpc, fchk, chks, el, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner, vm_page, bsd_copy, hello)
+        (insns, fpc, fchk, chks, el, rec, ainfo, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner, vm_page, bsd_copy, hello)
     } else {
         let mut ram = FlatRam::new(ram_base, ram_size as usize);
         ram.load_at(phys_base, &img);
         let mut bus = VmAppleBus::new(ram, StdoutSink { bytes: Vec::new(), echo: true });
-        let Ok((insns, fpc, fchk, chks, el)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval, stop_at) else {
+        let Ok((insns, fpc, fchk, chks, el, rec, ainfo)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval, stop_at, inject_events, auto_cmds, auto_delay, idle_probe, idle_opt_after_prompt, wav_dir) else {
             return ExitCode::FAILURE;
         };
         let banner = bus.uart.banner_str().unwrap_or("").to_string();
         let vm_page = bus.uart.vm_page_str().unwrap_or("").to_string();
         let bsd_copy = bus.uart.bsd_copy_str().unwrap_or("").to_string();
         let hello = bus.uart.hello_str().unwrap_or("").to_string();
-        (insns, fpc, fchk, chks, el, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner, vm_page, bsd_copy, hello)
+        (insns, fpc, fchk, chks, el, rec, ainfo, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner, vm_page, bsd_copy, hello)
     };
 
     println!(
@@ -1570,6 +1885,11 @@ fn run_boot(
     }
 
     if let Some(out) = emit_config {
+        let all_inj = if !inject_events.is_empty() { inject_events } else { &recorded_inj };
+        let final_prompts = match stop_at {
+            StopAt::Prompts(n) => n,
+            _ => 0,
+        };
         emit_s3_config(
             out,
             ram_base,
@@ -1585,6 +1905,9 @@ fn run_boot(
             final_pc,
             final_chk,
             if compressed { hot_frames } else { 0 },
+            all_inj,
+            final_prompts,
+            audio_info,
         );
     }
     ExitCode::SUCCESS
@@ -1607,6 +1930,12 @@ fn main() -> ExitCode {
     let mut check_opcodes_path: Option<PathBuf> = None;
     let mut sparse_pool_mb = 8usize;
     let mut stop_at = StopAt::Banner;
+    let mut inject_events: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut auto_cmds: Vec<Vec<u8>> = Vec::new();
+    let mut auto_delay = 50_000u64;
+    let mut idle_probe = 0u64;
+    let mut idle_opt_after_prompt = 0u32;
+    let mut wav_dir: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -1634,12 +1963,29 @@ fn main() -> ExitCode {
                     "vm_page" => StopAt::VmPage,
                     "bsd" => StopAt::Bsd,
                     "hello" => StopAt::Hello,
+                    s if s.starts_with("prompts:") => StopAt::Prompts(s[8..].parse().unwrap()),
                     other => {
-                        eprintln!("Unknown --stop-at value: {other} (expected banner|vm_page|bsd|hello)");
+                        eprintln!("Unknown --stop-at value: {other} (expected banner|vm_page|bsd|hello|prompts:N)");
                         return ExitCode::FAILURE;
                     }
                 };
             }
+            "--inject" => {
+                i += 1;
+                let (st_s, text) = args[i].split_once(':').expect("--inject STEP:TEXT");
+                let st: u64 = st_s.parse().unwrap();
+                let unesc = text.replace("\\n", "\n").replace("\\r", "\r").into_bytes();
+                inject_events.push((st, unesc));
+            }
+            "--auto-cmd" => {
+                i += 1;
+                let unesc = args[i].replace("\\n", "\n").replace("\\r", "\r").into_bytes();
+                auto_cmds.push(unesc);
+            }
+            "--auto-delay" => { i += 1; auto_delay = args[i].parse().unwrap(); }
+            "--idle-probe" => { i += 1; idle_probe = args[i].parse().unwrap(); }
+            "--idle-opt-after-prompt" => { i += 1; idle_opt_after_prompt = args[i].parse().unwrap(); }
+            "--wav-dir" => { i += 1; wav_dir = Some(PathBuf::from(&args[i])); }
             other => {
                 eprintln!("Unknown arg: {other}");
                 return ExitCode::FAILURE;
@@ -1650,11 +1996,11 @@ fn main() -> ExitCode {
 
     match mode {
         "lockstep" => run_lockstep(&meas_dir, &trace_path, mask_pac, stop_at),
-        "boot" => run_boot(&meas_dir, max_insns, sparse, compressed, hot_frames, checkpoint_interval, emit_config.as_ref(), dump_pages.as_ref(), sparse_pool_mb, stop_at),
+        "boot" => run_boot(&meas_dir, max_insns, sparse, compressed, hot_frames, checkpoint_interval, emit_config.as_ref(), dump_pages.as_ref(), sparse_pool_mb, stop_at, &inject_events, &auto_cmds, auto_delay, idle_probe, idle_opt_after_prompt, wav_dir.as_ref()),
         "analyze_mem" => run_analyze_mem(&meas_dir, max_insns, stop_at, dump_sites.as_ref()),
         "check_opcodes" => run_check_opcodes(check_opcodes_path.as_ref().unwrap()),
         _ => {
-            eprintln!("Usage: esp32xnu-pc (--lockstep [--trace PATH] [--mask-pac] | --boot [--sparse] [--compressed] [--hot-frames N] [--sparse-pool-mb N] [--dump-pages PATH] [--checkpoint-interval N] [--emit-s3-config PATH] [--max-insns N] | --analyze-mem [--dump-sites PATH] [--max-insns N] | --check-opcodes PATH) [--stop-at banner|vm_page|bsd|hello] [--meas-dir DIR]");
+            eprintln!("Usage: esp32xnu-pc (--lockstep [--trace PATH] [--mask-pac] | --boot [--sparse] [--compressed] [--hot-frames N] [--sparse-pool-mb N] [--dump-pages PATH] [--checkpoint-interval N] [--emit-s3-config PATH] [--inject STEP:TEXT] [--auto-cmd TEXT] [--auto-delay N] [--idle-opt-after-prompt N] [--wav-dir DIR] [--max-insns N] | --analyze-mem [--dump-sites PATH] [--max-insns N] | --check-opcodes PATH) [--stop-at banner|vm_page|bsd|hello|prompts:N] [--meas-dir DIR]");
             ExitCode::FAILURE
         }
     }

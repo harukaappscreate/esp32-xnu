@@ -120,8 +120,12 @@ impl Cpu {
         if (self.sys.sctlr_el1 & (1 << 23)) == 0 {
             self.sys.pan = 1 << 22;
         }
-        if ((self.sys.id_aa64pfr1_el1 >> 36) & 0xF) != 0 && (self.sys.sctlr_el1 & (1 << 61)) == 0 {
-            self.sys.allint = 1 << 13; // FEAT_NMI: ALLINT = ~SCTLR_EL1.NMI on EL1 entry
+        if ((self.sys.id_aa64pfr1_el1 >> 36) & 0xF) != 0 {
+            self.sys.allint = if (self.sys.sctlr_el1 & (1 << 62)) == 0 {
+                1 << 13 // FEAT_NMI: ALLINT = ~SCTLR_EL1.SPINTMASK (bit 62) on EL1 entry
+            } else {
+                0
+            };
         }
         self.sys.ssbs = ((self.sys.sctlr_el1 >> 44) & 1) << 12; // DSSBS -> PSTATE.SSBS
         self.el = 1;
@@ -149,6 +153,30 @@ impl Cpu {
             true
         } else {
             false
+        }
+    }
+
+    /// Trap an illegal/privileged instruction executed at EL0 as EC=0x00, IL=1.
+    #[inline]
+    fn take_el0_undef(&mut self, pc: u64, next_pc: &mut u64) {
+        self.enter_el1_exception(0x400, pc, Some(1u64 << 25), None);
+        *next_pc = self.pc;
+    }
+
+    #[inline]
+    fn el0_sysreg_allowed(id: u32, is_write: bool, sctlr_el1: u64) -> bool {
+        // op0=3 (0b11), op1=3 (0b011) -> top 5 bits = 0b11_011 = 0xD800..0xE000.
+        if (id & 0xF800) != 0xD800 {
+            return false;
+        }
+        match id {
+            // R/W at EL0: NZCV, DIT, SSBS, FPCR, FPSR, TPIDR_EL0
+            0xDA10 | 0xDA15 | 0xDA16 | 0xDA20 | 0xDA21 | 0xDE82 => true,
+            // Read-only at EL0: CTR_EL0 (gated by SCTLR_EL1.UCT bit 15),
+            // DCZID_EL0, TPIDRRO_EL0, CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0, CNTVCTSS_EL0
+            0xD801 => !is_write && (sctlr_el1 & (1 << 15)) != 0,
+            0xD807 | 0xDE83 | 0xDF00 | 0xDF01 | 0xDF02 | 0xDF06 => !is_write,
+            _ => false,
         }
     }
 
@@ -711,6 +739,10 @@ impl Cpu {
         }
         // ERET / ERETAA / ERETAB (must precede BR/BLR/RET check)
         if insn == 0xD69F_03E0 || (insn & 0xFFFF_FBFF) == 0xD69F_0BFF {
+            if self.el == 0 {
+                self.take_el0_undef(pc, next_pc);
+                return Ok(());
+            }
             let target = self.sys.elr_el1;
             let spsr = self.sys.spsr_el1 as u32;
             let target_el = ((spsr >> 2) & 3) as u8;
@@ -783,6 +815,10 @@ impl Cpu {
             let op1 = (insn >> 16) & 7;
             let crm = (insn >> 8) & 0xF;
             let op2 = (insn >> 5) & 7;
+            if self.el == 0 && !matches!((op1, op2), (3, 1) | (3, 4) | (3, 5)) {
+                self.take_el0_undef(pc, next_pc);
+                return Ok(());
+            }
             match (op1, op2) {
                 (0, 5) => self.set_sp_sel((crm & 1) as u8),               // SPSel
                 (0, 4) => self.sys.pan = if (crm & 1) != 0 { 1 << 22 } else { 0 }, // PAN
@@ -799,6 +835,21 @@ impl Cpu {
             let crn = (insn >> 12) & 0xF;
             let crm = (insn >> 8) & 0xF;
             let op2 = (insn >> 5) & 7;
+            if self.el == 0 {
+                let allowed = if op1 == 3 && crn == 7 {
+                    if (crm, op2) == (4, 1) {
+                        (self.sys.sctlr_el1 & (1 << 14)) != 0 // DC ZVA gated by DZE
+                    } else {
+                        (self.sys.sctlr_el1 & (1 << 26)) != 0 // Cache maint gated by UCI
+                    }
+                } else {
+                    false
+                };
+                if !allowed {
+                    self.take_el0_undef(pc, next_pc);
+                    return Ok(());
+                }
+            }
             let val = self.get_x(rt);
             match (op1, crn, crm, op2) {
                 // DC ZVA (op1=3, CRn=7, CRm=4, op2=1)
@@ -857,6 +908,10 @@ impl Cpu {
         if (insn & 0xFFF0_0000) == 0xD530_0000 {
             let rt = insn & 0x1F;
             let id = sys_id_from_insn(insn);
+            if self.el == 0 && !Self::el0_sysreg_allowed(id, false, self.sys.sctlr_el1) {
+                self.take_el0_undef(pc, next_pc);
+                return Ok(());
+            }
             let val = match id {
                 // SP_EL0 (S3_0_C4_C1_0)
                 0xC208 => if self.sp_sel == 0 { self.sp } else { self.sp_el0 },
@@ -875,6 +930,10 @@ impl Cpu {
         if (insn & 0xFFF0_0000) == 0xD510_0000 {
             let rt = insn & 0x1F;
             let id = sys_id_from_insn(insn);
+            if self.el == 0 && !Self::el0_sysreg_allowed(id, true, self.sys.sctlr_el1) {
+                self.take_el0_undef(pc, next_pc);
+                return Ok(());
+            }
             let val = self.get_x(rt);
             match id {
                 0xC208 => {

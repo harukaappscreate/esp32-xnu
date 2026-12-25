@@ -454,4 +454,67 @@ mod tests {
         assert_eq!(cpu.sys.far_el1, 0x4008);
         assert_eq!(cpu.sys.esr_el1, (0x24 << 26) | (1 << 25) | (1 << 6) | 0x0F);
     }
+
+    #[test]
+    fn v060_spintmask_and_el0_sysreg_traps() {
+        let mut cpu = Cpu::new();
+        let mut ram = TestRam::new(0x1000);
+        let mut t = VirtualTimer::default();
+        let mut h = ZeroHvcHandler;
+        cpu.sys.vbar_el1 = 0xFFFF_FE00_0745_9000;
+
+        // FEAT_NMI: ALLINT follows ~SCTLR_EL1.SPINTMASK (bit 62), NOT NMI (bit 61).
+        cpu.sys.sctlr_el1 = 1 << 61; // NMI=1, SPINTMASK=0 -> ALLINT must be 1
+        cpu.enter_el1_exception(0x200, 0x1000, None, None);
+        assert_eq!(cpu.sys.allint, 1 << 13);
+
+        cpu.sys.sctlr_el1 = 1 << 62; // NMI=0, SPINTMASK=1 -> ALLINT must be 0
+        cpu.enter_el1_exception(0x200, 0x1000, None, None);
+        assert_eq!(cpu.sys.allint, 0);
+
+        // EL0 ERET must trap as EC=0x00, IL=1 to VBAR+0x400.
+        cpu.el = 0;
+        cpu.sp_sel = 0;
+        cpu.pc = 0x400;
+        cpu.step_with_opcode(0xD69F_03E0, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.el, 1);
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9400);
+        assert_eq!(cpu.sys.esr_el1, 1 << 25);
+        assert_eq!(cpu.sys.elr_el1, 0x400);
+
+        // EL0 MRS SCTLR_EL1 (0xD538_1000) traps.
+        cpu.el = 0;
+        cpu.sp_sel = 0;
+        cpu.pc = 0x404;
+        cpu.step_with_opcode(0xD538_1000, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9400);
+        assert_eq!(cpu.sys.esr_el1, 1 << 25);
+
+        // EL0 MSR DAIF, x0 (0xD51B_4220) traps.
+        cpu.el = 0;
+        cpu.sp_sel = 0;
+        cpu.pc = 0x408;
+        cpu.step_with_opcode(0xD51B_4220, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9400);
+
+        // EL0 MSR TPIDRRO_EL0, x0 (0xD51B_D060) traps (read-only at EL0).
+        cpu.el = 0;
+        cpu.sp_sel = 0;
+        cpu.pc = 0x40C;
+        cpu.step_with_opcode(0xD51B_D060, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9400);
+
+        // EL0 MSR/MRS TPIDR_EL0 and MRS NZCV succeed.
+        cpu.el = 0;
+        cpu.sp_sel = 0;
+        cpu.pc = 0x410;
+        cpu.x[0] = 0x1234_5678_9ABC_DEF0;
+        cpu.step_with_opcode(0xD51B_D040, &mut ram, &mut t, &mut h).unwrap(); // msr tpidr_el0, x0
+        cpu.step_with_opcode(0xD53B_D041, &mut ram, &mut t, &mut h).unwrap(); // mrs x1, tpidr_el0
+        assert_eq!(cpu.x[1], 0x1234_5678_9ABC_DEF0);
+        cpu.nzcv = 0xA000_0000;
+        cpu.step_with_opcode(0xD53B_4202, &mut ram, &mut t, &mut h).unwrap(); // mrs x2, nzcv
+        assert_eq!(cpu.x[2], 0xA000_0000);
+        assert_eq!(cpu.el, 0);
+    }
 }
