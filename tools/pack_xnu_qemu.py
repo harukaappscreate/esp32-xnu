@@ -383,6 +383,8 @@ def build_adt(
             + u64(0x00030000) + u64(0x10000)
             + u64(0x00040000) + u64(0x10000),
         )
+    gic.prop("interrupt-controller", b"")
+    gic.prop("#interrupt-cells", u32(3))
     gic.prop("AAPL,phandle", u32(2))
 
     timer = arm_io.child("timer")

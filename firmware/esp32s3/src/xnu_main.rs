@@ -41,7 +41,7 @@ use esp_hal::system::reset_reason;
 use esp_hal::time::{Instant, Rate};
 use esp_println::Printer;
 
-use aarch64_core::{Cpu, MemFault, StepError, VirtualTimer, ZeroHvcHandler};
+use aarch64_core::{Cpu, MemFault, StepError, TimerSource, VirtualTimer, ZeroHvcHandler};
 use vmapple_machine::pl011::Pl011Sink;
 use vmapple_machine::{SparseBootRam, VmAppleBus};
 
@@ -53,7 +53,7 @@ const EXTMEM_ORIGIN: u32 = 0x3C00_0000;
 const MMU_PAGE_SIZE: u32 = 0x0001_0000; // 64 KiB
 const MMU_ACCESS_FLASH: u32 = 0;
 
-const BOOT_LOG_CAP: usize = 8192;
+const BOOT_LOG_CAP: usize = 12288;
 
 struct BootLog {
     buf: [u8; BOOT_LOG_CAP],
@@ -251,7 +251,7 @@ fn main() -> ! {
     let mut lcd = Console::new(spi, dc, rst, tx_buf);
     lcd.init();
 
-    log_and_show(&mut lcd, CYAN, "=== esp32-xnu (XNU 25.5.0) ===");
+    log_and_show(&mut lcd, CYAN, "=== esp32-xnu 0.4.0 (XNU 25.5.0) ===");
     let mut line = Line::new();
     let _ = write!(line, "fw={} no-SD rst={:?}", env!("CARGO_PKG_VERSION"), reason);
     log_and_show(&mut lcd, WHITE, line.as_str());
@@ -369,16 +369,27 @@ fn main() -> ! {
     };
     let mut hvc = ZeroHvcHandler;
 
-    log_and_show(&mut lcd, CYAN, "Booting XNU 25.5.0 (VMAPPLE)...");
+    log_and_show(&mut lcd, CYAN, "Booting XNU 25.5.0 -> BSD Copyright...");
+    let progress_row = lcd.reserve_line(YELLOW, "0.0M/92.1M (0%) initializing...");
 
     let t_wall = Instant::now();
     let mut t_seg = Instant::now();
     let mut emu_us: u64 = 0;
     let mut insns: u64 = 0;
     let mut chk_idx: usize = 0;
-    let max_insns: u64 = xnu_layout::FINAL_BANNER_INSNS.saturating_add(500_000);
+    let mut fiq_count: u64 = 0;
+    let mut banner_shown = false;
+    let mut vm_page_shown = false;
+    let target_insns: u64 = xnu_layout::FINAL_BANNER_INSNS;
+    let max_insns: u64 = target_insns.saturating_add(5_000_000);
 
     loop {
+        if (cpu.sys.daif & 0x40) == 0 && (cpu.sys.cntv_ctl_el0 & 3) == 1 {
+            let fiq = bus.fiq_pending(&cpu.sys, timer.peek_cntvct(cpu.insns));
+            if cpu.maybe_take_fiq(fiq) {
+                fiq_count += 1;
+            }
+        }
         if let Err(err) = cpu.step(&mut *bus, &mut timer, &mut hvc) {
             let step_num = insns + 1;
             match err {
@@ -411,6 +422,45 @@ fn main() -> ! {
 
         insns += 1;
 
+        if !banner_shown && bus.uart.banner_seen {
+            emu_us += t_seg.elapsed().as_micros();
+            banner_shown = true;
+            if let Some(banner) = bus.uart.banner_str() {
+                lcd.print_wrapped(GREEN, banner);
+            }
+            t_seg = Instant::now();
+        }
+        if !vm_page_shown && bus.uart.vm_page_seen {
+            emu_us += t_seg.elapsed().as_micros();
+            vm_page_shown = true;
+            if let Some(vm_page) = bus.uart.vm_page_str() {
+                lcd.print_wrapped(GREEN, vm_page);
+            }
+            t_seg = Instant::now();
+        }
+
+        if insns % 500_000 == 0 {
+            emu_us += t_seg.elapsed().as_micros();
+            let ips = (insns * 1_000_000) / emu_us.max(1);
+            let pct = ((insns * 100) / target_insns.max(1)).min(99);
+            let el_s = t_wall.elapsed().as_millis() / 1000;
+            line = Line::new();
+            let _ = write!(
+                line,
+                "{}.{}M/{}.{}M ({}%) {}k/s {}pg {}s",
+                insns / 1_000_000,
+                (insns % 1_000_000) / 100_000,
+                target_insns / 1_000_000,
+                (target_insns % 1_000_000) / 100_000,
+                pct,
+                ips / 1000,
+                bus.ram.allocated_slots,
+                el_s
+            );
+            lcd.set_line(progress_row, YELLOW, line.as_str());
+            t_seg = Instant::now();
+        }
+
         if insns % xnu_layout::CHECKPOINT_INTERVAL == 0 {
             emu_us += t_seg.elapsed().as_micros();
             let chk = cpu.reg_checksum();
@@ -435,28 +485,18 @@ fn main() -> ! {
             line = Line::new();
             let _ = write!(
                 line,
-                "CHK {}k OK pc=0x{:016X} chk=0x{:016X} {} ips",
-                insns / 1000,
+                "CHK {}M OK pc=0x{:016X} chk=0x{:016X} {} ips fiq={}",
+                insns / 1_000_000,
                 cpu.pc,
                 chk,
-                ips
+                ips,
+                fiq_count
             );
             log_serial_only(line.as_str());
-            if insns % 400_000 == 0 {
-                line = Line::new();
-                let _ = write!(
-                    line,
-                    "CHK {}k OK {} ips pg={}",
-                    insns / 1000,
-                    ips,
-                    bus.ram.allocated_slots
-                );
-                lcd.print_line(WHITE, line.as_str());
-            }
             t_seg = Instant::now();
         }
 
-        if bus.uart.banner_seen {
+        if bus.uart.bsd_copy_seen {
             emu_us += t_seg.elapsed().as_micros();
             let wall_us = t_wall.elapsed().as_micros();
             let final_chk = cpu.reg_checksum();
@@ -466,6 +506,7 @@ fn main() -> ! {
             if insns != xnu_layout::FINAL_BANNER_INSNS
                 || cpu.pc != xnu_layout::FINAL_BANNER_PC
                 || final_chk != xnu_layout::FINAL_BANNER_CHK
+                || chk_idx != xnu_layout::CHECKPOINTS.len()
             {
                 let mut l1 = Line::new();
                 let _ = write!(l1, "ERR: FINAL MISMATCH n={}", insns);
@@ -481,8 +522,22 @@ fn main() -> ! {
             let ips_emu = (insns * 1_000_000) / emu_us.max(1);
             let ips_wall = (insns * 1_000_000) / wall_us.max(1);
             let banner = bus.uart.banner_str().unwrap_or("(none)");
+            let vm_page = bus.uart.vm_page_str().unwrap_or("(none)");
+            let bsd_copy = bus.uart.bsd_copy_str().unwrap_or("(none)");
 
-            log_and_show_wrapped(&mut lcd, GREEN, banner);
+            line = Line::new();
+            let _ = write!(
+                line,
+                "DONE 100% {}.{}M insns fiq={}",
+                insns / 1_000_000,
+                (insns % 1_000_000) / 100_000,
+                fiq_count
+            );
+            lcd.set_line(progress_row, GREEN, line.as_str());
+
+            log_serial_only(banner);
+            log_serial_only(vm_page);
+            log_and_show_wrapped(&mut lcd, GREEN, bsd_copy);
 
             line = Line::new();
             let _ = write!(

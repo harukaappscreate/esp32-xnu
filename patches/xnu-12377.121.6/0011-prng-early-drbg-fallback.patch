@@ -1,0 +1,121 @@
+Keep the early NIST HMAC-SHA256 DRBG as the kernel PRNG when no PRNG kext is installed.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: patches/0020-prng-the-early-drbg-stays-the-generator-when-no-prng-is-inst.patch
+of elkir0/darwintv, Copyright (c) 2026 DarwinTV contributors
+(https://github.com/elkir0/darwintv; its patches/ are APSL 2.0)
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights
+Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -282,6 +282,23 @@
+ static void
+ read_random_generate(uint8_t *buffer, size_t numbytes);
+ 
++/*
++ * Single-CPU kernels booted without the corecrypto kext never call
++ * register_and_init_prng(). Mask interrupts around the early DRBG so
++ * threads can safely share it until a kernel PRNG is registered.
++ */
++static boolean_t
++erandom_lock(void)
++{
++	return ml_set_interrupts_enabled(FALSE);
++}
++
++static void
++erandom_unlock(boolean_t interrupts_enabled)
++{
++	(void) ml_set_interrupts_enabled(interrupts_enabled);
++}
++
+ // This code is used only during early boot (until corecrypto kext is
+ // loaded), so it's better not to inline it.
+ __attribute__((noinline))
+@@ -291,6 +308,9 @@
+ 	uint8_t * buffer_bytes = buf;
+ 	size_t n;
+ 	int rc;
++	boolean_t interrupts_enabled;
++
++	interrupts_enabled = erandom_lock();
+ 
+ 	// The DBRG request size is limited, so we break the request into
+ 	// chunks.
+@@ -301,11 +321,28 @@
+ 		// request a reseed; therefore, we panic on any error
+ 		rc = ccdrbg_generate(&erandom.drbg_info, (struct ccdrbg_state *)erandom.drbg_state, n, buffer_bytes, 0, NULL);
+ 		if (rc != CCDRBG_STATUS_OK) {
++			erandom_unlock(interrupts_enabled);
+ 			panic("read_erandom ccdrbg error %d", rc);
+ 		}
+ 
+ 		buffer_bytes += n;
+ 		nbytes -= n;
++	}
++
++	erandom_unlock(interrupts_enabled);
++}
++
++/* Reseed the early DRBG when write_random() is called with no kernel PRNG. */
++static void
++reseed_erandom(const uint8_t *seed, size_t seedlen)
++{
++	boolean_t interrupts_enabled = erandom_lock();
++	int rc = ccdrbg_reseed(&erandom.drbg_info, (struct ccdrbg_state *)erandom.drbg_state, seedlen, seed, 0, NULL);
++
++	erandom_unlock(interrupts_enabled);
++
++	if (rc != CCDRBG_STATUS_OK) {
++		panic("reseed_erandom ccdrbg error %d", rc);
+ 	}
+ }
+ 
+@@ -370,6 +407,12 @@
+ __mockable void
+ read_random(void * buffer, u_int numbytes)
+ {
++	if (!prng_ready) {
++		/* No module installed the kernel PRNG: keep using the early DRBG. */
++		read_erandom(buffer, numbytes);
++		return;
++	}
++
+ 	prng_funcs.refresh(prng_ctx);
+ 	read_random_generate(buffer, numbytes);
+ }
+@@ -428,6 +471,13 @@
+ 		memcpy(seed, buffer, numbytes);
+ 	}
+ 
++	if (!prng_ready) {
++		/* No module installed the kernel PRNG: reseed the early DRBG instead. */
++		reseed_erandom(seed, sizeof(seed));
++		cc_clear(sizeof(seed), seed);
++		return 0;
++	}
++
+ 	prng_funcs.reseed(prng_ctx, sizeof(seed), seed);
+ 	cc_clear(sizeof(seed), seed);
+ 

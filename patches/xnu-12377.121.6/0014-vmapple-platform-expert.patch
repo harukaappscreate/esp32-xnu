@@ -1,0 +1,132 @@
+Add a built-in IODTPlatformExpert subclass for VMAPPLE when booting without kexts.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: patches/0019-iokit-arm-a-platform-expert-in-the-kernel-for-bcm2712.patch
+of elkir0/darwintv, Copyright (c) 2026 DarwinTV contributors
+(https://github.com/elkir0/darwintv; its patches/ are APSL 2.0)
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights
+Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/iokit/Kernel/arm/VMApplePlatformExpert.cpp b/iokit/Kernel/arm/VMApplePlatformExpert.cpp
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/iokit/Kernel/arm/VMApplePlatformExpert.cpp
+@@ -0,0 +1,71 @@
++/*
++ * Minimal device-tree platform expert for kext-less VMAPPLE boot.
++ * Adapted from elkir0/darwintv patch 0019 (APSL 2.0).
++ */
++
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <machine/machine_routines.h>
++
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++
++#define super IODTPlatformExpert
++
++class VMApplePlatformExpert : public IODTPlatformExpert
++{
++	OSDeclareDefaultStructors(VMApplePlatformExpert);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void processTopLevel(IORegistryEntry *rootEntry) APPLE_KEXT_OVERRIDE;
++	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
++	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(VMApplePlatformExpert, IODTPlatformExpert)
++
++bool
++VMApplePlatformExpert::start(IOService *provider)
++{
++	if (!super::start(provider)) {
++		return false;
++	}
++
++	ml_set_max_cpus((unsigned int)ml_get_max_cpu_number() + 1);
++
++	return true;
++}
++
++void
++VMApplePlatformExpert::processTopLevel(IORegistryEntry *rootEntry)
++{
++	IORegistryEntry *cpus = rootEntry->childFromPath("cpus", gIODTPlane);
++	if (cpus != NULL) {
++		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
++		cpus->release();
++	}
++
++	IORegistryEntry *soc = rootEntry->childFromPath("arm-io", gIODTPlane);
++	if (soc != NULL) {
++		createNubs(this, IODTFindMatchingEntries(soc, kIODTExclusive, NULL));
++		soc->release();
++	}
++
++	createNubs(this, IODTFindMatchingEntries(rootEntry, kIODTExclusive,
++	    "('chosen', 'cpus', 'defaults')"));
++}
++
++const char *
++VMApplePlatformExpert::deleteList(void)
++{
++	return "()";
++}
++
++const char *
++VMApplePlatformExpert::excludeList(void)
++{
++	return "('chosen', 'cpus', 'defaults')";
++}
++
++#endif /* ARM64_BOARD_CONFIG_VMAPPLE */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,14 @@
+ 
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++    "   {"
++    "     'IOClass'         = VMApplePlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'apple,vmapple';"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -6,3 +6,5 @@
+ # SMP
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
++
++iokit/Kernel/arm/VMApplePlatformExpert.cpp				optional iokitcpp

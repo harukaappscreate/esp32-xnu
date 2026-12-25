@@ -10,7 +10,7 @@ pub mod sparse_ram;
 
 pub use sparse_ram::SparseBootRam;
 
-use aarch64_core::{Bus, MemFault};
+use aarch64_core::{Bus, MemFault, SysRegs};
 use gicv3::{GicV3, GICD_BASE, GICD_SIZE, GICR_BASE, GICR_SIZE};
 use pl011::{Pl011, Pl011Sink, PL011_BASE, PL011_SIZE};
 
@@ -47,6 +47,18 @@ impl<M: GuestRam, S: Pl011Sink> VmAppleBus<M, S> {
             io_reads: 0,
             io_writes: 0,
         }
+    }
+
+    /// Return `true` when the GICv3 Group-0 FIQ line for PPI 27 (virtual timer) is asserted.
+    #[inline]
+    pub fn fiq_pending(&self, sys: &SysRegs, now: u64) -> bool {
+        sys.vtimer_irq_pending(now)
+            && !sys.gic_ppi27_active
+            && (self.gic.gicd_ctlr & 1) != 0
+            && (sys.icc_igrpen0_el1 & 1) != 0
+            && sys.icc_pmr_el1 > 0
+            && (self.gic.gicr_isenabler0 & (1 << 27)) != 0
+            && (self.gic.gicr_igroupr0 & (1 << 27)) == 0
     }
 }
 

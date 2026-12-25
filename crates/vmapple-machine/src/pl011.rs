@@ -6,6 +6,8 @@ pub const PL011_BASE: u64 = 0x0900_0000;
 pub const PL011_SIZE: u64 = 0x1000;
 
 const BANNER_PREFIX: &[u8] = b"Darwin Kernel Version ";
+const VM_PAGE_PREFIX: &[u8] = b"vm_page_bootstrap:";
+const BSD_COPY_PREFIX: &[u8] = b"Copyright (c) 1982";
 
 /// Optional sink receiving bytes emitted on PL011 `UARTDR`.
 pub trait Pl011Sink {
@@ -30,6 +32,12 @@ pub struct Pl011 {
     pub banner_buf: [u8; 256],
     pub banner_len: usize,
     pub banner_seen: bool,
+    pub vm_page_buf: [u8; 256],
+    pub vm_page_len: usize,
+    pub vm_page_seen: bool,
+    pub bsd_copy_buf: [u8; 256],
+    pub bsd_copy_len: usize,
+    pub bsd_copy_seen: bool,
     pub tx_bytes: u64,
 }
 
@@ -52,6 +60,12 @@ impl Pl011 {
             banner_buf: [0; 256],
             banner_len: 0,
             banner_seen: false,
+            vm_page_buf: [0; 256],
+            vm_page_len: 0,
+            vm_page_seen: false,
+            bsd_copy_buf: [0; 256],
+            bsd_copy_len: 0,
+            bsd_copy_seen: false,
             tx_bytes: 0,
         }
     }
@@ -59,6 +73,22 @@ impl Pl011 {
     pub fn banner_str(&self) -> Option<&str> {
         if self.banner_seen {
             core::str::from_utf8(&self.banner_buf[..self.banner_len]).ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn vm_page_str(&self) -> Option<&str> {
+        if self.vm_page_seen {
+            core::str::from_utf8(&self.vm_page_buf[..self.vm_page_len]).ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn bsd_copy_str(&self) -> Option<&str> {
+        if self.bsd_copy_seen {
+            core::str::from_utf8(&self.bsd_copy_buf[..self.bsd_copy_len]).ok()
         } else {
             None
         }
@@ -103,6 +133,16 @@ impl Pl011 {
                         self.banner_seen = true;
                         self.banner_len = self.line_len;
                         self.banner_buf[..self.line_len].copy_from_slice(&self.line_buf[..self.line_len]);
+                    }
+                    if !self.vm_page_seen && contains_bytes(&self.line_buf[..self.line_len], VM_PAGE_PREFIX) {
+                        self.vm_page_seen = true;
+                        self.vm_page_len = self.line_len;
+                        self.vm_page_buf[..self.line_len].copy_from_slice(&self.line_buf[..self.line_len]);
+                    }
+                    if !self.bsd_copy_seen && contains_bytes(&self.line_buf[..self.line_len], BSD_COPY_PREFIX) {
+                        self.bsd_copy_seen = true;
+                        self.bsd_copy_len = self.line_len;
+                        self.bsd_copy_buf[..self.line_len].copy_from_slice(&self.line_buf[..self.line_len]);
                     }
                     self.line_len = 0;
                 } else if self.line_len < self.line_buf.len() {

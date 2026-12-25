@@ -314,6 +314,25 @@ impl<'d> Console<'d> {
         write_fn(&footer);
     }
 
+    /// Overwrite an existing row in-place and redraw only that row band (no scrolling).
+    pub fn set_line(&mut self, row: usize, color: u16, text: &str) {
+        if row >= ROWS {
+            return;
+        }
+        self.lines[row].fill(b' ');
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(COLS);
+        self.lines[row][..n].copy_from_slice(&bytes[..n]);
+        self.colors[row] = color;
+        self.draw_row(row);
+    }
+
+    /// Print a line and return its row index for subsequent in-place updates.
+    pub fn reserve_line(&mut self, color: u16, text: &str) -> usize {
+        self.print_line(color, text);
+        self.row.saturating_sub(1)
+    }
+
     pub fn print_line(&mut self, color: u16, text: &str) {
         if self.row >= ROWS {
             for r in 0..(ROWS - 1) {

@@ -14,10 +14,15 @@ use vmapple_machine::pl011::Pl011Sink;
 use vmapple_machine::{GuestRam, SparseBootRam, VmAppleBus};
 
 const TRACE_REC_SIZE: usize = 272;
-/// Compare NZCV | PAN | DAIF | EL | SPSel (mask out transient BTI BTYPE bits [11:10]).
+/// Compare NZCV | PAN | DAIF | EL | SPSel only.
+/// Not compared: SSBS (bit 12), UAO (23), DIT (24), TCO (25), and the transient BTI BTYPE bits [11:10].
 const PSTATE_MASK: u32 = 0xF040_03CF;
 const CNTVCT_MRS_MASK: u32 = 0xFFFF_FFE0;
-const CNTVCT_MRS_VAL: u32 = 0xD53B_E040; // mrs xRt, cntvct_el0
+const CNTVCT_MRS_VAL: u32 = 0xD53B_E040;   // mrs xRt, cntvct_el0
+const CNTPCT_MRS_VAL: u32 = 0xD53B_E020;   // mrs xRt, cntpct_el0
+const CNTVCTSS_MRS_VAL: u32 = 0xD53B_E0C0; // mrs xRt, cntvctss_el0
+const PACGA_MASK: u32 = 0xFFE0_FC00;
+const PACGA_VAL: u32 = 0x9AC0_3000;       // pacga xd, xn, xm/sp
 
 const TIMER_SCALE_NUM: u64 = 1;
 const TIMER_SCALE_DEN: u64 = 1;
@@ -136,25 +141,32 @@ impl GuestRam for FlatRam {
 struct ReplayTimer {
     next_val: VecDeque<u64>,
     last: u64,
+    last_insns: u64,
 }
 
 impl ReplayTimer {
     fn new() -> Self {
-        Self { next_val: VecDeque::new(), last: 0 }
+        Self { next_val: VecDeque::new(), last: 0, last_insns: 0 }
     }
-    fn push(&mut self, v: u64) {
+    fn push(&mut self, v: u64, insns: u64) {
         self.next_val.push_back(v);
+        self.last_insns = insns;
     }
 }
 
 impl TimerSource for ReplayTimer {
-    fn read_cntvct(&mut self, _insns: u64) -> u64 {
+    fn read_cntvct(&mut self, insns: u64) -> u64 {
         if let Some(v) = self.next_val.pop_front() {
             self.last = v;
+            self.last_insns = insns;
             v
         } else {
             self.last
         }
+    }
+
+    fn peek_cntvct(&self, insns: u64) -> u64 {
+        self.last.wrapping_add(insns.saturating_sub(self.last_insns) / 16)
     }
 }
 
@@ -316,10 +328,18 @@ fn load_machine_flat(meas_dir: &PathBuf, echo: bool) -> (u64, u64, VmAppleBus<Fl
     (entry_pa, phys_base, bus)
 }
 
-fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool) -> ExitCode {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopAt {
+    Banner,
+    VmPage,
+    Bsd,
+}
+
+fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool, stop_at: StopAt) -> ExitCode {
     let (_entry_pa, _phys_base, mut bus) = load_machine_flat(meas_dir, false);
-    let f = File::open(trace_path).expect("open qemu_trace.bin");
+    let f = File::open(trace_path).expect("open trace");
     let file_len = f.metadata().unwrap().len() as usize;
+    let is_stream = file_len == 0;
     let total_recs = file_len / TRACE_REC_SIZE;
     let mut reader = BufReader::with_capacity(4 * 1024 * 1024, f);
 
@@ -342,6 +362,8 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool) -> Exi
     let mut steps = 0u64;
     let mut next_raw = [0u8; TRACE_REC_SIZE];
     let mut pac_masked_diffs = 0u64;
+    let mut lockstep_fiqs = 0u64;
+    let mut pacga_synced = 0u64;
 
     loop {
         if reader.read_exact(&mut next_raw).is_err() {
@@ -349,10 +371,11 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool) -> Exi
         }
         let next = TraceRec::from_bytes(&next_raw);
 
-        if (cur.opcode & CNTVCT_MRS_MASK) == CNTVCT_MRS_VAL {
+        let op_masked = cur.opcode & CNTVCT_MRS_MASK;
+        if op_masked == CNTVCT_MRS_VAL || op_masked == CNTPCT_MRS_VAL || op_masked == CNTVCTSS_MRS_VAL {
             let rd = (cur.opcode & 0x1F) as usize;
             let qv = if rd < 31 { next.x[rd] } else { 0 };
-            timer.push(qv);
+            timer.push(qv, cpu.insns);
         }
 
         match cpu.translate(&mut bus, cpu.pc) {
@@ -382,6 +405,51 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool) -> Exi
             return ExitCode::FAILURE;
         }
 
+        // `pacga` uses an IMPDEF hash in QEMU (`pauth-impdef=on`) vs Plan A's non-zero hash
+        // in aarch64-core; verify low32==0 & high32!=0 on both, then sync the IMPDEF tag.
+        if (cur.opcode & PACGA_MASK) == PACGA_VAL {
+            let rd = (cur.opcode & 0x1F) as usize;
+            if rd < 31
+                && (cpu.x[rd] as u32) == 0
+                && (next.x[rd] as u32) == 0
+                && cpu.x[rd] != 0
+                && next.x[rd] != 0
+            {
+                cpu.x[rd] = next.x[rd];
+                pacga_synced += 1;
+            }
+        }
+
+        // Detect async EL1 FIQ delivery between `cur` and `next` in QEMU trace.
+        // In QEMU TCG, `next` may jump to VBAR_EL1+0x100/0x300 right AFTER `cur` (e.g. msr DAIFClr).
+        if cpu.sys.vbar_el1 != 0
+            && cpu.pc != next.pc
+            && (next.pc == cpu.sys.vbar_el1.wrapping_add(0x100)
+                || next.pc == cpu.sys.vbar_el1.wrapping_add(0x300))
+        {
+            if (cpu.sys.daif & 0x40) != 0 {
+                eprintln!("=== UNEXPECTED MASKED FIQ at step {steps}: DAIF=0x{:x} ===", cpu.sys.daif);
+                dump_mismatch(steps, &cur, &next, cpu.pc, cpu.sp, cpu.pstate(), &cpu.x, mask_pac);
+                return ExitCode::FAILURE;
+            }
+            cpu.take_fiq();
+            if lockstep_fiqs < 3 {
+                eprintln!(
+                    "[lockstep FIQ #{}] step={steps} elr=0x{:016x} spsr=0x{:08x} qemu_pstate=0x{:08x} ours_pstate=0x{:08x}",
+                    lockstep_fiqs + 1,
+                    cpu.sys.elr_el1,
+                    cpu.sys.spsr_el1,
+                    next.pstate,
+                    cpu.pstate()
+                );
+            }
+            if !cpu.sys.vtimer_istatus(timer.peek_cntvct(cpu.insns)) {
+                timer.last = cpu.sys.cntv_cval_el0;
+                timer.last_insns = cpu.insns;
+            }
+            lockstep_fiqs += 1;
+        }
+
         let ours_pstate = cpu.pstate();
         let mut raw_mismatch = cpu.pc != next.pc || cpu.sp != next.sp || (ours_pstate & PSTATE_MASK) != (next.pstate & PSTATE_MASK);
         let mut masked_mismatch =
@@ -407,12 +475,16 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool) -> Exi
 
         cur = next;
         steps += 1;
+        if steps % 10_000_000 == 0 {
+            let el = t0.elapsed().as_secs_f64();
+            eprintln!("[lockstep] {steps} insns matched (fiqs={lockstep_fiqs}, {:.2} MIPS, {el:.1}s)", (steps as f64) / el / 1e6);
+        }
     }
 
     let elapsed = t0.elapsed().as_secs_f64();
+    let denom = if is_stream { steps.to_string() } else { total_recs.saturating_sub(1).to_string() };
     println!(
-        "LOCKSTEP PASS: {steps} / {} instructions matched 100% (mask_pac={mask_pac}, pac_masked_diffs={pac_masked_diffs}) in {elapsed:.3}s ({:.2} MIPS)",
-        total_recs.saturating_sub(1),
+        "LOCKSTEP PASS: {steps} / {denom} instructions matched 100% (mask_pac={mask_pac}, pac_masked_diffs={pac_masked_diffs}, pacga_synced={pacga_synced}, fiqs={lockstep_fiqs}) in {elapsed:.3}s ({:.2} MIPS)",
         (steps as f64) / elapsed / 1e6
     );
     if let Some(banner) = bus.uart.banner_str() {
@@ -420,6 +492,22 @@ fn run_lockstep(meas_dir: &PathBuf, trace_path: &PathBuf, mask_pac: bool) -> Exi
     } else {
         eprintln!("WARNING: banner line not observed on PL011!");
         return ExitCode::FAILURE;
+    }
+    if stop_at == StopAt::VmPage || stop_at == StopAt::Bsd {
+        if let Some(vm_page) = bus.uart.vm_page_str() {
+            println!("VM_PAGE: {vm_page}");
+        } else {
+            eprintln!("WARNING: vm_page_bootstrap line not observed on PL011!");
+            return ExitCode::FAILURE;
+        }
+    }
+    if stop_at == StopAt::Bsd {
+        if let Some(bsd_copy) = bus.uart.bsd_copy_str() {
+            println!("BSD_COPY: {bsd_copy}");
+        } else {
+            eprintln!("WARNING: Copyright (c) 1982 line not observed on PL011!");
+            return ExitCode::FAILURE;
+        }
     }
     ExitCode::SUCCESS
 }
@@ -494,6 +582,7 @@ fn boot_loop<M: GuestRam>(
     boot_args_pa: u64,
     max_insns: u64,
     checkpoint_interval: u64,
+    stop_at: StopAt,
 ) -> Result<(u64, u64, u64, Vec<(u64, u64, u64)>, f64), ExitCode> {
     let mut cpu = Cpu::new();
     cpu.pc = entry_pa;
@@ -508,7 +597,12 @@ fn boot_loop<M: GuestRam>(
     let mut checkpoints = Vec::new();
 
     let t0 = Instant::now();
+    let mut fiq_count = 0u64;
     for step in 0..max_insns {
+        let fiq = bus.fiq_pending(&cpu.sys, timer.peek_cntvct(cpu.insns));
+        if cpu.maybe_take_fiq(fiq) {
+            fiq_count += 1;
+        }
         if let Err(err) = cpu.step(bus, &mut timer, &mut hvc) {
             match err {
                 StepError::Memory(MemFault::ReadOnlyWrite { pa, size, val }) => {
@@ -536,13 +630,19 @@ fn boot_loop<M: GuestRam>(
             checkpoints.push((insns, cpu.pc, chk));
             println!("CHK step={insns} pc=0x{:016x} chk=0x{chk:016x}", cpu.pc);
         }
-        if bus.uart.banner_seen {
+        let done = match stop_at {
+            StopAt::Banner => bus.uart.banner_seen,
+            StopAt::VmPage => bus.uart.vm_page_seen,
+            StopAt::Bsd => bus.uart.bsd_copy_seen,
+        };
+        if done {
             let elapsed = t0.elapsed().as_secs_f64();
             let final_chk = cpu.reg_checksum();
+            eprintln!("[boot] fiqs={fiq_count}");
             return Ok((insns, cpu.pc, final_chk, checkpoints, elapsed));
         }
     }
-    eprintln!("\nBOOT TIMEOUT: reached max_insns={max_insns} without banner");
+    eprintln!("\nBOOT TIMEOUT: reached max_insns={max_insns} without target line");
     Err(ExitCode::FAILURE)
 }
 
@@ -552,6 +652,7 @@ fn run_boot(
     sparse: bool,
     checkpoint_interval: u64,
     emit_config: Option<&PathBuf>,
+    stop_at: StopAt,
 ) -> ExitCode {
     let layout_txt = fs::read_to_string(meas_dir.join("layout.json")).expect("read layout.json");
     let ram_base = json_u64(&layout_txt, "ram_base");
@@ -563,11 +664,11 @@ fn run_boot(
     let ro_ranges = parse_immutable_ro_ranges(&layout_txt);
     let img = fs::read(meas_dir.join("kernel_mem.bin")).expect("read kernel_mem.bin");
 
-    let (insns, final_pc, final_chk, checkpoints, elapsed, io_r, io_w, tx_bytes, banner) = if sparse {
-        let mut psram_pool = vec![0u8; 7 * 1024 * 1024];
+    let (insns, final_pc, final_chk, checkpoints, elapsed, io_r, io_w, tx_bytes, banner, vm_page, bsd_copy) = if sparse {
+        let mut psram_pool = vec![0u8; 8 * 1024 * 1024];
         let ram = SparseBootRam::new(ram_base, ram_size, phys_base, &img, &ro_ranges, &mut psram_pool);
         let mut bus = VmAppleBus::new(ram, StdoutSink { bytes: Vec::new(), echo: true });
-        let Ok((insns, fpc, fchk, chks, el)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval) else {
+        let Ok((insns, fpc, fchk, chks, el)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval, stop_at) else {
             return ExitCode::FAILURE;
         };
         println!(
@@ -580,16 +681,20 @@ fn run_boot(
             ro_ranges.len()
         );
         let banner = bus.uart.banner_str().unwrap_or("").to_string();
-        (insns, fpc, fchk, chks, el, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner)
+        let vm_page = bus.uart.vm_page_str().unwrap_or("").to_string();
+        let bsd_copy = bus.uart.bsd_copy_str().unwrap_or("").to_string();
+        (insns, fpc, fchk, chks, el, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner, vm_page, bsd_copy)
     } else {
         let mut ram = FlatRam::new(ram_base, ram_size as usize);
         ram.load_at(phys_base, &img);
         let mut bus = VmAppleBus::new(ram, StdoutSink { bytes: Vec::new(), echo: true });
-        let Ok((insns, fpc, fchk, chks, el)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval) else {
+        let Ok((insns, fpc, fchk, chks, el)) = boot_loop(&mut bus, entry_pa, boot_args_pa, max_insns, checkpoint_interval, stop_at) else {
             return ExitCode::FAILURE;
         };
         let banner = bus.uart.banner_str().unwrap_or("").to_string();
-        (insns, fpc, fchk, chks, el, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner)
+        let vm_page = bus.uart.vm_page_str().unwrap_or("").to_string();
+        let bsd_copy = bus.uart.bsd_copy_str().unwrap_or("").to_string();
+        (insns, fpc, fchk, chks, el, bus.io_reads, bus.io_writes, bus.uart.tx_bytes, banner, vm_page, bsd_copy)
     };
 
     println!(
@@ -598,6 +703,12 @@ fn run_boot(
     );
     println!("FINAL step={insns} pc=0x{final_pc:016x} chk=0x{final_chk:016x}");
     println!("BANNER: {banner}");
+    if !vm_page.is_empty() {
+        println!("VM_PAGE: {vm_page}");
+    }
+    if !bsd_copy.is_empty() {
+        println!("BSD_COPY: {bsd_copy}");
+    }
 
     if let Some(out) = emit_config {
         emit_s3_config(
@@ -626,9 +737,10 @@ fn main() -> ExitCode {
     let mut trace_path = PathBuf::from("third_party/meas/b_64m/qemu_trace.bin");
     let mut mask_pac = false;
     let mut sparse = false;
-    let mut max_insns = 5_000_000u64;
+    let mut max_insns = 20_000_000u64;
     let mut checkpoint_interval = 100_000u64;
     let mut emit_config: Option<PathBuf> = None;
+    let mut stop_at = StopAt::Banner;
 
     let mut i = 1;
     while i < args.len() {
@@ -642,6 +754,18 @@ fn main() -> ExitCode {
             "--max-insns" => { i += 1; max_insns = args[i].parse().unwrap(); }
             "--checkpoint-interval" => { i += 1; checkpoint_interval = args[i].parse().unwrap(); }
             "--emit-s3-config" => { i += 1; emit_config = Some(PathBuf::from(&args[i])); }
+            "--stop-at" => {
+                i += 1;
+                stop_at = match args[i].as_str() {
+                    "banner" => StopAt::Banner,
+                    "vm_page" => StopAt::VmPage,
+                    "bsd" => StopAt::Bsd,
+                    other => {
+                        eprintln!("Unknown --stop-at value: {other} (expected banner|vm_page|bsd)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
             other => {
                 eprintln!("Unknown arg: {other}");
                 return ExitCode::FAILURE;
@@ -651,10 +775,10 @@ fn main() -> ExitCode {
     }
 
     match mode {
-        "lockstep" => run_lockstep(&meas_dir, &trace_path, mask_pac),
-        "boot" => run_boot(&meas_dir, max_insns, sparse, checkpoint_interval, emit_config.as_ref()),
+        "lockstep" => run_lockstep(&meas_dir, &trace_path, mask_pac, stop_at),
+        "boot" => run_boot(&meas_dir, max_insns, sparse, checkpoint_interval, emit_config.as_ref(), stop_at),
         _ => {
-            eprintln!("Usage: esp32xnu-pc (--lockstep [--trace PATH] [--mask-pac] | --boot [--sparse] [--checkpoint-interval N] [--emit-s3-config PATH] [--max-insns N]) [--meas-dir DIR]");
+            eprintln!("Usage: esp32xnu-pc (--lockstep [--trace PATH] [--mask-pac] | --boot [--sparse] [--checkpoint-interval N] [--emit-s3-config PATH] [--max-insns N]) [--stop-at banner|vm_page|bsd] [--meas-dir DIR]");
             ExitCode::FAILURE
         }
     }

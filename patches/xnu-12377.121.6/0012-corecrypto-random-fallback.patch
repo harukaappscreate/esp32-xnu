@@ -1,0 +1,107 @@
+Draw kmem/corecrypto random numbers from read_frandom() when no crypto kext is registered.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: patches/0017-corecrypto-random-without-a-crypto-module.patch
+of elkir0/darwintv, Copyright (c) 2026 DarwinTV contributors
+(https://github.com/elkir0/darwintv; its patches/ are APSL 2.0)
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights
+Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/libkern/crypto/corecrypto_rand.c b/libkern/crypto/corecrypto_rand.c
+--- a/libkern/crypto/corecrypto_rand.c
++++ b/libkern/crypto/corecrypto_rand.c
+@@ -29,6 +29,31 @@
+ #include <libkern/crypto/crypto_internal.h>
+ #include <corecrypto/ccrng.h>
+ #include <libkern/crypto/rand.h>
++#include <sys/random.h>
++
++/*
++ * Without a crypto kext, g_crypto_funcs stays NULL. Route the four kmem
++ * random entry points through the kernel's own DRBG (read_frandom) while
++ * leaving g_crypto_funcs NULL so other consumers still report "no crypto".
++ */
++static size_t
++random_kmem_ctx_size_none(void)
++{
++	return sizeof(uint64_t);
++}
++
++static uint64_t
++random_uniform_none(uint64_t bound)
++{
++	const uint64_t rejected = (0 - bound) % bound;
++	uint64_t random;
++
++	do {
++		read_frandom(&random, sizeof(random));
++	} while (random < rejected);
++
++	return random % bound;
++}
+ 
+ int
+ cc_rand_generate(void *out, size_t outlen)
+@@ -58,6 +83,11 @@
+ 	void *random,
+ 	size_t random_size)
+ {
++	if (g_crypto_funcs == NULL) {
++		read_frandom(random, (u_int)random_size);
++		return;
++	}
++
+ 	g_crypto_funcs->random_generate_fn(ctx, random, random_size);
+ }
+ 
+@@ -67,12 +97,21 @@
+ 	uint64_t bound,
+ 	uint64_t *random)
+ {
++	if (g_crypto_funcs == NULL) {
++		*random = random_uniform_none(bound);
++		return;
++	}
++
+ 	g_crypto_funcs->random_uniform_fn(ctx, bound, random);
+ }
+ 
+ size_t
+ crypto_random_kmem_ctx_size(void)
+ {
++	if (g_crypto_funcs == NULL) {
++		return random_kmem_ctx_size_none();
++	}
++
+ 	return g_crypto_funcs->random_kmem_ctx_size_fn();
+ }
+ 
+@@ -80,5 +119,9 @@
+ crypto_random_kmem_init(
+ 	crypto_random_ctx_t ctx)
+ {
++	if (g_crypto_funcs == NULL) {
++		return;
++	}
++
+ 	g_crypto_funcs->random_kmem_init_fn(ctx);
+ }

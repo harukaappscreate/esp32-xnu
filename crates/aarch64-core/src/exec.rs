@@ -73,7 +73,10 @@ impl Cpu {
     #[inline]
     pub fn pstate(&self) -> u32 {
         (self.nzcv & 0xF000_0000)
+            | (self.sys.dit as u32 & (1 << 24))
+            | (self.sys.uao as u32 & (1 << 23))
             | (self.sys.pan as u32 & (1 << 22))
+            | (self.sys.ssbs as u32 & (1 << 12))
             | (self.sys.daif as u32 & 0x3C0)
             | 0x4
             | (self.sp_sel as u32 & 1)
@@ -82,9 +85,38 @@ impl Cpu {
     #[inline]
     pub fn set_pstate(&mut self, pstate: u32) {
         self.nzcv = pstate & 0xF000_0000;
+        self.sys.dit = (pstate & (1 << 24)) as u64;
+        self.sys.uao = (pstate & (1 << 23)) as u64;
         self.sys.pan = (pstate & (1 << 22)) as u64;
+        self.sys.ssbs = (pstate & (1 << 12)) as u64;
         self.sys.daif = (pstate & 0x3C0) as u64;
         self.sp_sel = (pstate & 1) as u8;
+    }
+
+    #[inline]
+    pub fn take_fiq(&mut self) {
+        self.sys.elr_el1 = self.pc;
+        self.sys.spsr_el1 = self.pstate() as u64;
+        let offset = if self.sp_sel == 0 { 0x100 } else { 0x300 };
+        self.nzcv = 0; // Matches QEMU AArch64 TakeException (original flags preserved in SPSR_EL1)
+        self.sys.daif = 0x3C0;
+        if (self.sys.sctlr_el1 & (1 << 23)) == 0 {
+            self.sys.pan = 1 << 22;
+        }
+        self.sys.ssbs = ((self.sys.sctlr_el1 >> 44) & 1) << 12; // DSSBS -> PSTATE.SSBS
+        self.set_sp_sel(1);
+        self.exclusive_addr = None;
+        self.pc = self.sys.vbar_el1.wrapping_add(offset);
+    }
+
+    #[inline]
+    pub fn maybe_take_fiq(&mut self, fiq_line: bool) -> bool {
+        if fiq_line && (self.sys.daif & (1 << 6)) == 0 {
+            self.take_fiq();
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -400,7 +432,7 @@ impl Cpu {
                         let top = if sign_bit != 0 { !0u64 } else { 0 };
                         (bot & tmask) | (top & !tmask)
                     }
-                    0b01 => bot, // BFM
+                    0b01 => (dst & !tmask) | (bot & tmask), // BFM
                     0b10 => bot & tmask, // UBFM
                     _ => return Err(StepError::Undefined { pc, insn }),
                 };
@@ -486,6 +518,21 @@ impl Cpu {
             }
             return Ok(());
         }
+        // ERET / ERETAA / ERETAB (must precede BR/BLR/RET check)
+        if insn == 0xD69F_03E0 || (insn & 0xFFFF_FBFF) == 0xD69F_0BFF {
+            let target = self.sys.elr_el1;
+            let spsr = self.sys.spsr_el1 as u32;
+            self.nzcv = spsr & 0xF000_0000;
+            self.sys.dit = (spsr & (1 << 24)) as u64;
+            self.sys.uao = (spsr & (1 << 23)) as u64;
+            self.sys.pan = (spsr & (1 << 22)) as u64;
+            self.sys.ssbs = (spsr & (1 << 12)) as u64;
+            self.sys.daif = (spsr & 0x3C0) as u64;
+            self.set_sp_sel((spsr & 1) as u8);
+            self.exclusive_addr = None;
+            *next_pc = target;
+            return Ok(());
+        }
         // Unconditional branch register (BR / BLR / RET)
         if (insn & 0xFE1F_FC1F) == 0xD61F_0000 {
             let opc = (insn >> 21) & 3;
@@ -501,6 +548,13 @@ impl Cpu {
         if (insn & 0xFFE0_001F) == 0xD400_0002 {
             let imm16 = ((insn >> 5) & 0xFFFF) as u16;
             hvc.handle_hvc(imm16, &mut self.x);
+            return Ok(());
+        }
+        // WFI: advance virtual timer if armed & unmasked and not yet asserted
+        if insn == 0xD503_207F {
+            if (self.sys.cntv_ctl_el0 & 3) == 1 && !self.sys.vtimer_istatus(timer.peek_cntvct(self.insns)) {
+                timer.advance_to(self.sys.cntv_cval_el0, self.insns);
+            }
             return Ok(());
         }
         // HINTs (NOP, BTI, YIELD, WFE, WFI, SEV, SEVL, PAC* hints)
@@ -564,7 +618,15 @@ impl Cpu {
         if (insn & 0xFFF0_0000) == 0xD530_0000 {
             let rt = insn & 0x1F;
             let id = sys_id_from_insn(insn);
-            let val = self.sys.read(id, self.insns, timer);
+            let val = match id {
+                // SP_EL0 (S3_0_C4_C1_0)
+                0xC208 => if self.sp_sel == 0 { self.sp } else { self.sp_el0 },
+                // SPSel (S3_0_C4_C2_0)
+                0xC210 => self.sp_sel as u64,
+                // NZCV (S3_3_C4_C2_0)
+                0xDA10 => self.nzcv as u64,
+                _ => self.sys.read(id, self.insns, timer),
+            };
             self.set_x(rt, val);
             return Ok(());
         }
@@ -573,8 +635,21 @@ impl Cpu {
             let rt = insn & 0x1F;
             let id = sys_id_from_insn(insn);
             let val = self.get_x(rt);
-            if self.sys.write(id, val) {
-                self.tlb.flush_all();
+            match id {
+                0xC208 => {
+                    if self.sp_sel == 0 {
+                        self.sp = val;
+                    } else {
+                        self.sp_el0 = val;
+                    }
+                }
+                0xC210 => self.set_sp_sel((val & 1) as u8),
+                0xDA10 => self.nzcv = (val as u32) & 0xF000_0000,
+                _ => {
+                    if self.sys.write(id, val, self.insns, timer) {
+                        self.tlb.flush_all();
+                    }
+                }
             }
             return Ok(());
         }
@@ -583,9 +658,20 @@ impl Cpu {
 
     // ---- Loads and Stores ----
     fn exec_ldst<B: Bus>(&mut self, insn: u32, pc: u64, bus: &mut B) -> Result<(), StepError> {
-        // AdvSIMD multiple structure load/store (LD4, etc.)
+        // AdvSIMD multiple structure load/store (LD1..LD4 / ST1..ST4)
         if (insn & 0xBFBF_0000) == 0x0C00_0000 || (insn & 0xBFA0_0000) == 0x0C80_0000 {
             return self.exec_simd_ldst_multi(insn, pc, bus);
+        }
+        // AdvSIMD single structure load and replicate (LD1R..LD4R)
+        if (insn & 0xBFDF_E000) == 0x0D40_C000 || (insn & 0xBFC0_E000) == 0x0DC0_C000 {
+            return self.exec_simd_ldst_single_rep(insn, pc, bus);
+        }
+        // AdvSIMD single structure load/store (LD1..LD4 / ST1..ST4 element)
+        if (insn & 0xBF9F_0000) == 0x0D00_0000 || (insn & 0xBF80_0000) == 0x0D80_0000 {
+            let op_hi = (insn >> 14) & 3;
+            if op_hi != 3 {
+                return self.exec_simd_ldst_single_elem(insn, pc, bus);
+            }
         }
         // Load register (literal): GP & SIMD
         if (insn & 0x3B00_0000) == 0x1800_0000 {
@@ -621,6 +707,10 @@ impl Cpu {
                 }
             }
             return Ok(());
+        }
+        // Compare and swap pair (CASP / CASPA / CASPL / CASPAL): bit 31=0, o2(bit 23)=0, o1(bit 21)=1
+        if (insn & 0xBFA0_7C00) == 0x0820_7C00 {
+            return self.exec_casp(insn, pc, bus);
         }
         // Exclusive / Ordered / CAS (0x0800_0000 mask 0x3F00_0000)
         if (insn & 0x3F00_0000) == 0x0800_0000 {
@@ -862,11 +952,35 @@ impl Cpu {
         let old = self.read_mem(bus, addr, bytes).map_err(StepError::Memory)?;
         let arg = self.get_x(rs);
         let new = match opc {
-            0x0 => old.wrapping_add(arg),   // LDADD
-            0x1 => old & !arg,              // LDCLR
-            0x2 => old ^ arg,               // LDEOR
-            0x3 => old | arg,               // LDSET
-            0x8 => arg,                     // SWP
+            0x0 => old.wrapping_add(arg),                                   // LDADD
+            0x1 => old & !arg,                                              // LDCLR
+            0x2 => old ^ arg,                                               // LDEOR
+            0x3 => old | arg,                                               // LDSET
+            0x4 => {
+                // LDSMAX
+                if size == 3 {
+                    (old as i64).max(arg as i64) as u64
+                } else {
+                    (old as u32 as i32).max(arg as u32 as i32) as u32 as u64
+                }
+            }
+            0x5 => {
+                // LDSMIN
+                if size == 3 {
+                    (old as i64).min(arg as i64) as u64
+                } else {
+                    (old as u32 as i32).min(arg as u32 as i32) as u32 as u64
+                }
+            }
+            0x6 => {
+                // LDUMAX
+                if size == 3 { old.max(arg) } else { (old as u32).max(arg as u32) as u64 }
+            }
+            0x7 => {
+                // LDUMIN
+                if size == 3 { old.min(arg) } else { (old as u32).min(arg as u32) as u64 }
+            }
+            0x8 => arg,                                                     // SWP
             _ => return Err(StepError::Undefined { pc, insn }),
         };
         self.write_mem(bus, addr, bytes, new).map_err(StepError::Memory)?;
@@ -876,33 +990,222 @@ impl Cpu {
 
     fn exec_simd_ldst_multi<B: Bus>(&mut self, insn: u32, pc: u64, bus: &mut B) -> Result<(), StepError> {
         let q = (insn >> 30) & 1;
-        let l = (insn >> 22) & 1;
         let is_post = (insn >> 23) & 1 != 0;
+        let l = (insn >> 22) & 1;
         let rm = (insn >> 16) & 0x1F;
         let opcode = (insn >> 12) & 0xF;
         let size = (insn >> 10) & 3;
         let rn = (insn >> 5) & 0x1F;
         let rt = (insn & 0x1F) as usize;
 
-        if l != 1 || opcode != 0b0000 || size != 0 {
+        let (rpt, selem) = match opcode {
+            0b0000 => (1usize, 4usize), // LD4 / ST4
+            0b0010 => (4, 1),           // LD1 / ST1 (4 regs)
+            0b0100 => (1, 3),           // LD3 / ST3
+            0b0110 => (3, 1),           // LD1 / ST1 (3 regs)
+            0b0111 => (1, 1),           // LD1 / ST1 (1 reg)
+            0b1000 => (1, 2),           // LD2 / ST2
+            0b1010 => (2, 1),           // LD1 / ST1 (2 regs)
+            _ => return Err(StepError::Undefined { pc, insn }),
+        };
+        let esize = 1usize << size;
+        if size == 3 && q == 0 && selem != 1 {
             return Err(StepError::Undefined { pc, insn });
         }
-        // LD4 {vt.16b, vt+1.16b, vt+2.16b, vt+3.16b}, [xn]
-        let nbytes = if q == 1 { 16 } else { 8 };
+        let datasize = if q == 1 { 16usize } else { 8usize };
+        let elems = datasize / esize;
         let base = self.get_x_or_sp(rn);
-        let mut regs = [[0u8; 16]; 4];
-        for elem in 0..nbytes {
-            for r in 0..4 {
-                let b = self.read_mem(bus, base.wrapping_add((elem * 4 + r) as u64), 1)
-                    .map_err(StepError::Memory)? as u8;
-                regs[r][elem] = b;
+        let mut addr = base;
+
+        if l == 1 {
+            for r in 0..rpt {
+                let mut regs = [[0u8; 16]; 4];
+                for e in 0..elems {
+                    for s in 0..selem {
+                        let val = self.read_mem(bus, addr, esize as u32).map_err(StepError::Memory)?;
+                        let off = e * esize;
+                        regs[s][off..off + esize].copy_from_slice(&val.to_le_bytes()[..esize]);
+                        addr = addr.wrapping_add(esize as u64);
+                    }
+                }
+                for s in 0..selem {
+                    simd::set_bytes(&mut self.v[(rt + r + s) & 31], regs[s]);
+                }
+            }
+        } else {
+            for r in 0..rpt {
+                let mut regs = [[0u8; 16]; 4];
+                for s in 0..selem {
+                    regs[s] = simd::get_bytes(&self.v[(rt + r + s) & 31]);
+                }
+                for e in 0..elems {
+                    for s in 0..selem {
+                        let off = e * esize;
+                        let val = match esize {
+                            1 => regs[s][off] as u64,
+                            2 => u16::from_le_bytes([regs[s][off], regs[s][off + 1]]) as u64,
+                            4 => u32::from_le_bytes([
+                                regs[s][off],
+                                regs[s][off + 1],
+                                regs[s][off + 2],
+                                regs[s][off + 3],
+                            ]) as u64,
+                            8 => u64::from_le_bytes([
+                                regs[s][off],
+                                regs[s][off + 1],
+                                regs[s][off + 2],
+                                regs[s][off + 3],
+                                regs[s][off + 4],
+                                regs[s][off + 5],
+                                regs[s][off + 6],
+                                regs[s][off + 7],
+                            ]),
+                            _ => return Err(StepError::Undefined { pc, insn }),
+                        };
+                        self.write_mem(bus, addr, esize as u32, val).map_err(StepError::Memory)?;
+                        addr = addr.wrapping_add(esize as u64);
+                    }
+                }
             }
         }
-        for r in 0..4 {
-            simd::set_bytes(&mut self.v[(rt + r) & 31], regs[r]);
+        if is_post {
+            let delta = if rm == 31 {
+                (rpt * selem * datasize) as u64
+            } else {
+                self.get_x(rm)
+            };
+            self.set_x_or_sp(rn, base.wrapping_add(delta));
+        }
+        Ok(())
+    }
+
+    fn exec_casp<B: Bus>(&mut self, insn: u32, pc: u64, bus: &mut B) -> Result<(), StepError> {
+        let is64 = (insn >> 30) & 1 != 0;
+        let bytes = if is64 { 8u32 } else { 4u32 };
+        let rs = (insn >> 16) & 0x1F;
+        let rn = (insn >> 5) & 0x1F;
+        let rt = insn & 0x1F;
+        if (rs & 1) != 0 || (rt & 1) != 0 {
+            return Err(StepError::Undefined { pc, insn });
+        }
+        let addr = self.get_x_or_sp(rn);
+        let exp0 = self.get_reg(rs, is64);
+        let exp1 = self.get_reg(rs + 1, is64);
+        let des0 = self.get_reg(rt, is64);
+        let des1 = self.get_reg(rt + 1, is64);
+        let old0 = self.read_mem(bus, addr, bytes).map_err(StepError::Memory)?;
+        let old1 = self.read_mem(bus, addr.wrapping_add(bytes as u64), bytes).map_err(StepError::Memory)?;
+        let cmp0 = if is64 { old0 } else { old0 as u32 as u64 };
+        let cmp1 = if is64 { old1 } else { old1 as u32 as u64 };
+        if cmp0 == exp0 && cmp1 == exp1 {
+            self.write_mem(bus, addr, bytes, des0).map_err(StepError::Memory)?;
+            self.write_mem(bus, addr.wrapping_add(bytes as u64), bytes, des1).map_err(StepError::Memory)?;
+        }
+        self.set_reg(rs, cmp0, is64);
+        self.set_reg(rs + 1, cmp1, is64);
+        Ok(())
+    }
+
+    fn exec_simd_ldst_single_elem<B: Bus>(&mut self, insn: u32, pc: u64, bus: &mut B) -> Result<(), StepError> {
+        let q = (insn >> 30) & 1;
+        let is_post = (insn >> 23) & 1 != 0;
+        let l = (insn >> 22) & 1;
+        let r_bit = (insn >> 21) & 1;
+        let rm = (insn >> 16) & 0x1F;
+        let opcode = (insn >> 13) & 7;
+        let s_bit = (insn >> 12) & 1;
+        let size = (insn >> 10) & 3;
+        let rn = (insn >> 5) & 0x1F;
+        let rt = (insn & 0x1F) as usize;
+
+        let selem = (((opcode & 1) << 1) | r_bit) as usize + 1;
+        let scale = opcode >> 1;
+        let (esize, index) = match scale {
+            0 => (1usize, ((q << 3) | (s_bit << 2) | size) as usize),
+            1 => {
+                if (size & 1) != 0 {
+                    return Err(StepError::Undefined { pc, insn });
+                }
+                (2usize, ((q << 2) | (s_bit << 1) | (size >> 1)) as usize)
+            }
+            2 => {
+                if size == 0 {
+                    (4usize, ((q << 1) | s_bit) as usize)
+                } else if size == 1 && s_bit == 0 {
+                    (8usize, q as usize)
+                } else {
+                    return Err(StepError::Undefined { pc, insn });
+                }
+            }
+            _ => return Err(StepError::Undefined { pc, insn }),
+        };
+
+        let base = self.get_x_or_sp(rn);
+        let mut addr = base;
+        let off = index * esize;
+        if l == 1 {
+            for s in 0..selem {
+                let val = self.read_mem(bus, addr, esize as u32).map_err(StepError::Memory)?;
+                let mut reg = simd::get_bytes(&self.v[(rt + s) & 31]);
+                reg[off..off + esize].copy_from_slice(&val.to_le_bytes()[..esize]);
+                simd::set_bytes(&mut self.v[(rt + s) & 31], reg);
+                addr = addr.wrapping_add(esize as u64);
+            }
+        } else {
+            for s in 0..selem {
+                let reg = simd::get_bytes(&self.v[(rt + s) & 31]);
+                let val = match esize {
+                    1 => reg[off] as u64,
+                    2 => u16::from_le_bytes([reg[off], reg[off + 1]]) as u64,
+                    4 => u32::from_le_bytes([reg[off], reg[off + 1], reg[off + 2], reg[off + 3]]) as u64,
+                    8 => u64::from_le_bytes([
+                        reg[off], reg[off + 1], reg[off + 2], reg[off + 3],
+                        reg[off + 4], reg[off + 5], reg[off + 6], reg[off + 7],
+                    ]),
+                    _ => return Err(StepError::Undefined { pc, insn }),
+                };
+                self.write_mem(bus, addr, esize as u32, val).map_err(StepError::Memory)?;
+                addr = addr.wrapping_add(esize as u64);
+            }
         }
         if is_post {
-            let delta = if rm == 31 { (nbytes * 4) as u64 } else { self.get_x(rm) };
+            let delta = if rm == 31 { (selem * esize) as u64 } else { self.get_x(rm) };
+            self.set_x_or_sp(rn, base.wrapping_add(delta));
+        }
+        Ok(())
+    }
+
+    fn exec_simd_ldst_single_rep<B: Bus>(&mut self, insn: u32, pc: u64, bus: &mut B) -> Result<(), StepError> {
+        let q = (insn >> 30) & 1;
+        let is_post = (insn >> 23) & 1 != 0;
+        let r_bit = (insn >> 21) & 1;
+        let rm = (insn >> 16) & 0x1F;
+        let s_bit = (insn >> 12) & 1;
+        let size = (insn >> 10) & 3;
+        let rn = (insn >> 5) & 0x1F;
+        let rt = (insn & 0x1F) as usize;
+        let _ = pc;
+
+        let selem = ((s_bit << 1) | r_bit) as usize + 1;
+        let esize = 1usize << size;
+        let datasize = if q == 1 { 16usize } else { 8usize };
+        let elems = datasize / esize;
+        let base = self.get_x_or_sp(rn);
+        let mut addr = base;
+
+        for s in 0..selem {
+            let val = self.read_mem(bus, addr, esize as u32).map_err(StepError::Memory)?;
+            let vb = val.to_le_bytes();
+            let mut out = [0u8; 16];
+            for e in 0..elems {
+                let off = e * esize;
+                out[off..off + esize].copy_from_slice(&vb[..esize]);
+            }
+            simd::set_bytes(&mut self.v[(rt + s) & 31], out);
+            addr = addr.wrapping_add(esize as u64);
+        }
+        if is_post {
+            let delta = if rm == 31 { (selem * esize) as u64 } else { self.get_x(rm) };
             self.set_x_or_sp(rn, base.wrapping_add(delta));
         }
         Ok(())
@@ -1185,6 +1488,14 @@ impl Cpu {
             self.v[rd] = [self.get_x(rn), 0];
             return Ok(());
         }
+        // Scalar FP FMOV register-to-register (S/D)
+        if (insn & 0xFFBF_FC00) == 0x1E20_4000 {
+            let is_d = (insn >> 22) & 1 != 0;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rd = (insn & 0x1F) as usize;
+            self.v[rd] = [if is_d { self.v[rn][0] } else { self.v[rn][0] as u32 as u64 }, 0];
+            return Ok(());
+        }
         // DUP (general): 0Q00_1110_000_imm5_00001_1_Rn_Rd
         if (insn & 0xBFE0_FC00) == 0x0E00_0C00 {
             let q = (insn >> 30) & 1;
@@ -1237,6 +1548,82 @@ impl Cpu {
             simd::set_bytes(&mut self.v[rd], out);
             return Ok(());
         }
+        // UMOV (general): 0Q00_1110_000_imm5_00111_1_Rn_Rd
+        if (insn & 0xBFE0_FC00) == 0x0E00_3C00 {
+            let q = (insn >> 30) & 1;
+            let imm5 = (insn >> 16) & 0x1F;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rd = insn & 0x1F;
+            let bytes = simd::get_bytes(&self.v[rn]);
+            if (imm5 & 1) != 0 {
+                let idx = (imm5 >> 1) as usize;
+                self.set_w(rd, bytes[idx] as u32);
+            } else if (imm5 & 2) != 0 {
+                let idx = ((imm5 >> 2) * 2) as usize;
+                self.set_w(rd, u16::from_le_bytes([bytes[idx], bytes[idx + 1]]) as u32);
+            } else if (imm5 & 4) != 0 {
+                let idx = ((imm5 >> 3) * 4) as usize;
+                self.set_w(
+                    rd,
+                    u32::from_le_bytes([bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3]]),
+                );
+            } else if (imm5 & 8) != 0 && q == 1 {
+                let idx = ((imm5 >> 4) * 8) as usize;
+                self.set_x(
+                    rd,
+                    u64::from_le_bytes([
+                        bytes[idx],
+                        bytes[idx + 1],
+                        bytes[idx + 2],
+                        bytes[idx + 3],
+                        bytes[idx + 4],
+                        bytes[idx + 5],
+                        bytes[idx + 6],
+                        bytes[idx + 7],
+                    ]),
+                );
+            } else {
+                return Err(StepError::Undefined { pc, insn });
+            }
+            return Ok(());
+        }
+        // INS (element): 0110_1110_000_imm5_0_imm4_1_Rn_Rd
+        if (insn & 0xFFE0_8400) == 0x6E00_0400 {
+            let imm5 = (insn >> 16) & 0x1F;
+            let imm4 = (insn >> 11) & 0xF;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rd = (insn & 0x1F) as usize;
+            let (esize, dst_idx, src_idx) = if (imm5 & 1) != 0 {
+                (1usize, (imm5 >> 1) as usize, imm4 as usize)
+            } else if (imm5 & 2) != 0 {
+                (2, (imm5 >> 2) as usize, (imm4 >> 1) as usize)
+            } else if (imm5 & 4) != 0 {
+                (4, (imm5 >> 3) as usize, (imm4 >> 2) as usize)
+            } else if (imm5 & 8) != 0 {
+                (8, (imm5 >> 4) as usize, (imm4 >> 3) as usize)
+            } else {
+                return Err(StepError::Undefined { pc, insn });
+            };
+            let src = simd::get_bytes(&self.v[rn]);
+            let mut dst = simd::get_bytes(&self.v[rd]);
+            let d = dst_idx * esize;
+            let s = src_idx * esize;
+            dst[d..d + esize].copy_from_slice(&src[s..s + esize]);
+            simd::set_bytes(&mut self.v[rd], dst);
+            return Ok(());
+        }
+        // EXT
+        if (insn & 0xBFE0_8400) == 0x2E00_0000 {
+            if simd::exec_ext(&mut self.v, insn) {
+                return Ok(());
+            }
+        }
+        // Permute (UZP1/UZP2/TRN1/TRN2/ZIP1/ZIP2)
+        if (insn & 0xBF20_8C00) == 0x0E00_0800 {
+            if simd::exec_permute(&mut self.v, insn) {
+                return Ok(());
+            }
+        }
         // Modified immediate (MOVI / ORR / MVNI / BIC)
         if (insn & 0x9FF8_0400) == 0x0F00_0400 {
             if simd::exec_mod_imm(&mut self.v, insn) {
@@ -1261,7 +1648,19 @@ impl Cpu {
                 return Ok(());
             }
         }
-        // Three same (AND/ORR/EOR/BIC/ORN/BSL/BIT/BIF/ADD/SUB/CMEQ/CMHI/CMHS/CMGT/CMGE/USHL)
+        // Two-reg misc (CNT / XTN / XTN2 / FNEG)
+        if (insn & 0x9F3E_0C00) == 0x0E20_0800 {
+            if simd::exec_two_reg_misc(&mut self.v, insn) {
+                return Ok(());
+            }
+        }
+        // Three different (SMULL / SMULL2 / UMULL / UMULL2)
+        if (insn & 0x9F20_0C00) == 0x0E20_0000 {
+            if simd::exec_three_diff(&mut self.v, insn) {
+                return Ok(());
+            }
+        }
+        // Three same (AND/ORR/EOR/BIC/ORN/BSL/BIT/BIF/ADD/SUB/MLA/MLS/MUL/CMEQ/CMHI/CMHS/CMGT/CMGE/USHL)
         if (insn & 0x9F20_0400) == 0x0E20_0400 {
             if simd::exec_three_same(&mut self.v, insn) {
                 return Ok(());

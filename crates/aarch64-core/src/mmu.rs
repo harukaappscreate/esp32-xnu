@@ -229,9 +229,9 @@ pub fn at_s1e1r<B: Bus>(bus: &mut B, sys: &SysRegs, va: u64) -> u64 {
             (attr << 56) | pa_field | (1u64 << 11) | (1u64 << 9) | sh_field
         }
         Err(MemFault::TranslationFault { level, .. }) => {
-            // F=1, FST = 0b000100 | level
-            1 | ((0b00_0100u64 | (level as u64 & 3)) << 1)
+            // F=1, bit 11 (RES1/LPAE), FST = 0b000100 | level
+            1 | (1u64 << 11) | ((0b00_0100u64 | (level as u64 & 3)) << 1)
         }
-        Err(_) => 1 | (0b00_1100u64 << 1),
+        Err(_) => 1 | (1u64 << 11) | (0b00_1100u64 << 1),
     }
 }

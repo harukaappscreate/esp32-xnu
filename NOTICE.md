@@ -17,7 +17,7 @@ Apple が配布するバイナリ（カーネル、kext、KDK、IPSW、launchd�
 | `firmware/esp32s3/` の ILI9341 初期化、USB-Serial-JTAG ログ、PSRAM・ビルド設定、`tools/make_esp32s3_image.py` のパーティション表 | [harukaappscreate/esp32-x68k](https://github.com/harukaappscreate/esp32-x68k)（同じ作者） | Copyright (c) 2026 haruka_apps | MIT（`LICENSE`） |
 
 ## XNU 向けパッチ（APSL 2.0）
-`patches/xnu-12377.121.6/` の 10 本は、KDK なしで `RELEASE_ARM64_VMAPPLE` をビルドするための、XNU の変更です。
+`patches/xnu-12377.121.6/` の 15 本は、KDK なしで `RELEASE_ARM64_VMAPPLE` をビルドし（`0001`〜`0010`）、kext なしで BSD の著作権行まで起動する（`0011`〜`0015`）ための、XNU の変更です。
 ライセンス全文は、同じフォルダの `APPLE_LICENSE` です。変更した日付、内容、告知は、各パッチの先頭に書いてあります。
 
 次のパッチは、他のプロジェクトのパッチを元にしています。
@@ -30,6 +30,11 @@ Apple が配布するバイナリ（カーネル、kext、KDK、IPSW、launchd�
 | `0006`, `0007` | 同 `patches/0009` |
 | `0008` | 同 `patches/0009`, `patches/0010` |
 | `0010` | 同 `patches/0012`, `patches/0013` |
+| `0011` | 同 `patches/0020` |
+| `0012` | 同 `patches/0017` |
+| `0013` | 同 `patches/0018` |
+| `0014` | 同 `patches/0019` |
+| `0015` | 同 `patches/0016` |
 
 - blacktop/darwin-xnu-build: Copyright (c) 2023-2025 blacktop、MIT（`LICENSES/darwin-xnu-build-MIT.txt`）
 - elkir0/darwintv: Copyright (c) 2026 DarwinTV contributors、XNU 向けのパッチは APSL 2.0
@@ -44,7 +49,15 @@ Apple が配布するバイナリ（カーネル、kext、KDK、IPSW、launchd�
 
 ## QEMU（GPLv2）との関係
 `crates/aarch64-core`, `crates/vmapple-machine`, `crates/esp32xnu-pc` は独自に書いた実装で、QEMU のコードは写していません。
-QEMU は PC 上で外部のプログラムとして動かし、結果を 1 命令ずつ比べるために使いました。比べられるように、ID レジスタや GIC の初期値など、一部のレジスタの値は QEMU の動作に合わせています（`sysreg.rs`, `mmu.rs`, `gicv3.rs`）。
+QEMU は PC 上で外部のプログラムとして動かし、結果を 1 命令ずつ比べるために使いました。比べられるように、次の値と動作は QEMU に合わせています。
+
+- ID レジスタとキャッシュ情報レジスタの値、`FPCR` のトラップ有効化ビットを書けなくすること（`sysreg.rs`）
+- 割り込みに入る時に `NZCV` を 0 にすること（`exec.rs` の `take_fiq`）
+- `AT S1E1R` の結果（`PAR_EL1`）の決まったビット（`mmu.rs`）
+- GIC の初期値（`gicv3.rs`）
+
+`pacga` の計算は QEMU とは別の、独自の式です（鍵を使わない掛け算と回転）。比較の時は、上位 32 ビットを QEMU の値に置き換えて続けています（`crates/esp32xnu-pc`）。
+
 比較に使ったプラグインとトレースデータは、このリポジトリに含みません。
 
 ## 参考にした資料（コードのコピーなし）
