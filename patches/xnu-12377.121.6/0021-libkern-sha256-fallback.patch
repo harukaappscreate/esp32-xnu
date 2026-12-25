@@ -1,0 +1,74 @@
+Fall back SHA256_Init/Update/Final to kernel's ccsha256_di() when g_crypto_funcs is NULL.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: patches/0026-libkern-the-kernel-s-own-sha-256-without-the-crypto-module.patch
+of elkir0/darwintv, Copyright (c) 2026 DarwinTV contributors
+(https://github.com/elkir0/darwintv; its patches/ are APSL 2.0)
+
+Portions Copyright (c) 1999-2024 Apple Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -31,6 +31,7 @@
+ #include <libkern/libkern.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#include <corecrypto/ccsha2.h>
+ 
+ #if defined(CRYPTO_SHA2)
+ 
+@@ -38,6 +39,11 @@
+ SHA256_Init(SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_init(ccsha256_di(), ctx->ctx);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -52,6 +58,11 @@
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_update(ccsha256_di(), ctx->ctx, len, data);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -61,6 +72,11 @@
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_final(ccsha256_di(), ctx->ctx, digest);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);

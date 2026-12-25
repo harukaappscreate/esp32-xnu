@@ -1,0 +1,161 @@
+Register a minimal no-entitlement AMFI interface for VMAPPLE without kexts.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: patches/0029-bsd-amfi-s-interface-for-the-boards-that-boot-without-its-kext.patch
+of elkir0/darwintv, Copyright (c) 2026 DarwinTV contributors
+(https://github.com/elkir0/darwintv; its patches/ are APSL 2.0)
+
+Portions Copyright (c) 1999-2024 Apple Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -398,6 +398,7 @@
+ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
++bsd/kern/amfi_static.c			standard
+ bsd/kern/kern_csr.c			optional config_csr
+ bsd/kern/kern_debug.c			standard
+ bsd/kern/kern_symfile.c			standard
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/amfi_static.c
+@@ -0,0 +1,118 @@
++/*
++ * Copyright (c) 2026 DarwinTV contributors, haruka_apps.
++ *
++ * Apple Public Source License 2.0 (http://www.opensource.apple.com/apsl/).
++ * Adapted from bsd/kern/amfi_static.c of elkir0/darwintv (patch 0029).
++ *
++ * Minimal AMFI interface for VMAPPLE when booting without kexts
++ * (AppleMobileFileIntegrity.kext is not loaded). This kernel has no trust cache
++ * and cannot grant or read entitlements: programs with no entitlements may run,
++ * programs carrying any entitlement are refused, and all entitlement queries
++ * return KERN_FAILURE. Unpopulated entry points remain NULL so any path needing
++ * them panics instead of granting access.
++ */
++
++#include <sys/param.h>
++#include <sys/proc_internal.h>
++#include <sys/ubc_internal.h>
++#include <kern/startup.h>
++#include <libkern/amfi/amfi.h>
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++
++static void
++no_entitlements_invalidate(__unused void *osentitlements)
++{
++}
++
++static void *
++no_entitlements_dict(__unused void *osentitlements)
++{
++	return NULL;
++}
++
++static kern_return_t
++no_entitlements_adjust(__unused void *osentitlements, struct cs_blob *code_signing_blob)
++{
++	if (code_signing_blob->csb_entitlements != NULL) {
++		return KERN_FAILURE;
++	}
++	return KERN_SUCCESS;
++}
++
++static kern_return_t
++no_entitlement_boolean(__unused const void *osentitlements,
++    __unused const char *entitlement_name)
++{
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_boolean_proc(__unused proc_t proc,
++    __unused const char *entitlement_name)
++{
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_string(__unused const void *osentitlements,
++    __unused const char *entitlement_name,
++    __unused const char *entitlement_value)
++{
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_string_proc(__unused proc_t proc,
++    __unused const char *entitlement_name,
++    __unused const char *entitlement_value)
++{
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_object(__unused const void *osentitlements,
++    __unused const char *entitlement_name,
++    void **entitlement_object)
++{
++	*entitlement_object = NULL;
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_object_proc(__unused proc_t proc,
++    __unused const char *entitlement_name,
++    void **entitlement_object)
++{
++	*entitlement_object = NULL;
++	return KERN_FAILURE;
++}
++
++static const OSEntitlementsInterface_t no_entitlements_interface = {
++	.version = OSENTITLEMENTS_INTERFACE_VERSION,
++	.adjustContextWithoutMonitor = no_entitlements_adjust,
++	.queryEntitlementBoolean = no_entitlement_boolean,
++	.queryEntitlementBooleanWithProc = no_entitlement_boolean_proc,
++	.queryEntitlementString = no_entitlement_string,
++	.queryEntitlementStringWithProc = no_entitlement_string_proc,
++	.copyEntitlementAsOSObject = no_entitlement_object,
++	.copyEntitlementAsOSObjectWithProc = no_entitlement_object_proc,
++};
++
++static const amfi_t amfi_without_kext = {
++	.OSEntitlements_invalidate = no_entitlements_invalidate,
++	.OSEntitlements_asdict = no_entitlements_dict,
++	.OSEntitlements = no_entitlements_interface,
++};
++
++__startup_func
++static void
++amfi_static_start(void)
++{
++	amfi_interface_register(&amfi_without_kext);
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, amfi_static_start);
++
++#endif /* ARM64_BOARD_CONFIG_VMAPPLE */

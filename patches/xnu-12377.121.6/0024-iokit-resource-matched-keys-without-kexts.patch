@@ -1,0 +1,45 @@
+Record IOResourceMatched keys even when no catalogue personality matches IOResources.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: patches/0031-IOKit-the-keys-a-resource-root-has-matched-without-the-kexts.patch
+of elkir0/darwintv, Copyright (c) 2026 DarwinTV contributors
+(https://github.com/elkir0/darwintv; its patches/ are APSL 2.0)
+
+Portions Copyright (c) 1999-2024 Apple Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5573,6 +5573,14 @@
+ 				probeCandidates( matches );
+ 			} else {
+ 				matches->release();
++
++				if (keepGuessing
++				    && ((this == gIOResources) || (this == gIOUserResources))) {
++					if (resourceKeys) {
++						resourceKeys->release();
++					}
++					resourceKeys = copyPropertyKeys();
++				}
+ 			}
+ 		}
+ 

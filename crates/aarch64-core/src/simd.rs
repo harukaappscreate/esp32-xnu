@@ -597,6 +597,24 @@ pub fn exec_across_lanes(v: &mut [[u64; 2]; 32], insn: u32) -> bool {
             v[rd] = [m as u64, 0];
             true
         }
+        (1, 0x0A, 1) => {
+            let mut m = 0u16;
+            for i in (0..nbytes).step_by(2) {
+                let x = u16::from_le_bytes([a[i], a[i + 1]]);
+                if x > m { m = x; }
+            }
+            v[rd] = [m as u64, 0];
+            true
+        }
+        (1, 0x0A, 2) => {
+            let mut m = 0u32;
+            for i in (0..nbytes).step_by(4) {
+                let x = u32::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3]]);
+                if x > m { m = x; }
+            }
+            v[rd] = [m as u64, 0];
+            true
+        }
         // ADDV (U=0, opcode=0x1B)
         (0, 0x1B, 0) => {
             let mut s = 0u8;
@@ -662,6 +680,32 @@ pub fn exec_two_reg_misc(v: &mut [[u64; 2]; 32], insn: u32) -> bool {
             set_bytes(&mut v[rd], out);
             true
         }
+        // CMEQ (zero) (U=0, opcode=0x09)
+        (0, 0x09) => {
+            let esize = 1usize << size;
+            let mut out = [0u8; 16];
+            for i in (0..nbytes).step_by(esize) {
+                let is_zero = a[i..i + esize].iter().all(|&b| b == 0);
+                if is_zero {
+                    out[i..i + esize].fill(0xFF);
+                }
+            }
+            set_bytes(&mut v[rd], out);
+            true
+        }
+        // CMLT (zero) (U=0, opcode=0x0A)
+        (0, 0x0A) => {
+            let esize = 1usize << size;
+            let mut out = [0u8; 16];
+            for i in (0..nbytes).step_by(esize) {
+                let is_neg = (a[i + esize - 1] & 0x80) != 0;
+                if is_neg {
+                    out[i..i + esize].fill(0xFF);
+                }
+            }
+            set_bytes(&mut v[rd], out);
+            true
+        }
         // FNEG (U=1, size[1]=1, opcode=0x0F)
         (1, 0x0F) if (size & 2) != 0 => {
             let mut out = [0u8; 16];
@@ -693,6 +737,47 @@ pub fn exec_three_diff(v: &mut [[u64; 2]; 32], insn: u32) -> bool {
     let opcode = (insn >> 12) & 0xF;
     let rn = ((insn >> 5) & 0x1F) as usize;
     let rd = (insn & 0x1F) as usize;
+
+    if opcode == 0x01 && size <= 2 {
+        // SADDW / SADDW2 (U=0) and UADDW / UADDW2 (U=1)
+        let src_bytes = 1usize << size;
+        let dst_bytes = src_bytes * 2;
+        let src_base = if q == 1 { 8 } else { 0 };
+        let count = 8 / src_bytes;
+        let a = get_bytes(&v[rn]);
+        let b = get_bytes(&v[rm]);
+        let mut out = [0u8; 16];
+        let is_unsigned = u == 1;
+        for k in 0..count {
+            let s = src_base + k * src_bytes;
+            let d = k * dst_bytes;
+            let sum: u64 = match dst_bytes {
+                2 => {
+                    let x = u16::from_le_bytes([a[d], a[d + 1]]);
+                    let y = if is_unsigned { b[s] as u16 } else { b[s] as i8 as i16 as u16 };
+                    x.wrapping_add(y) as u64
+                }
+                4 => {
+                    let x = u32::from_le_bytes([a[d], a[d + 1], a[d + 2], a[d + 3]]);
+                    let y_raw = u16::from_le_bytes([b[s], b[s + 1]]);
+                    let y = if is_unsigned { y_raw as u32 } else { y_raw as i16 as i32 as u32 };
+                    x.wrapping_add(y) as u64
+                }
+                8 => {
+                    let x = u64::from_le_bytes([
+                        a[d], a[d + 1], a[d + 2], a[d + 3], a[d + 4], a[d + 5], a[d + 6], a[d + 7],
+                    ]);
+                    let y_raw = u32::from_le_bytes([b[s], b[s + 1], b[s + 2], b[s + 3]]);
+                    let y = if is_unsigned { y_raw as u64 } else { y_raw as i32 as i64 as u64 };
+                    x.wrapping_add(y)
+                }
+                _ => return false,
+            };
+            out[d..d + dst_bytes].copy_from_slice(&sum.to_le_bytes()[..dst_bytes]);
+        }
+        set_bytes(&mut v[rd], out);
+        return true;
+    }
 
     if opcode != 0x0C || size > 2 {
         return false;

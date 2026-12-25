@@ -316,6 +316,8 @@ def build_adt(
     timebase_hz: int,
     cmdline: str,
     panic_pa: int | None,
+    ramdisk_pa: int | None = None,
+    ramdisk_size: int | None = None,
 ) -> bytes:
     root = AdtNode("device-tree")
     root.prop("compatible", "apple,vmapple" if profile == "b" else "raspberrypi,5-model-b")
@@ -333,7 +335,9 @@ def build_adt(
     seed = bytes((i * 37 + 0x5A) & 0xFF for i in range(seed_len))
     chosen.prop("random-seed", seed)
     chosen.prop("AAPL,phandle", u32(10))
-    chosen.child("memory-map")
+    mem_map = chosen.child("memory-map")
+    if ramdisk_pa is not None and ramdisk_size is not None:
+        mem_map.prop("RAMDisk", u64(ramdisk_pa) + u64(ramdisk_size))
 
     memory = root.child("memory")
     memory.prop("device_type", "memory")
@@ -469,6 +473,7 @@ def main() -> int:
     ap.add_argument("--ram-mb", type=int, default=512)
     ap.add_argument("--timebase-hz", type=int, default=62500000)
     ap.add_argument("--cmdline", default="debug=0xc serial=1 cpus=1 keepsyms=1 -noprogress")
+    ap.add_argument("--ramdisk", type=Path, default=None, help="Optional RAM disk image (e.g. static init for rd=md0)")
     ap.add_argument("--stub", type=Path, default=Path(__file__).with_name("qemu_boot_stub.S"))
     ap.add_argument(
         "--strip-pac",
@@ -544,10 +549,40 @@ def main() -> int:
     if do_strip_pac:
         pac_stats = strip_pac_instructions(img_buf, exec_sections, virt_base)
 
-    # Place ADT and boot_args immediately after kernel segments.
+    # Place ADT, boot_args, and optional RAM disk immediately after kernel segments.
     adt_off = align_up(len(img_buf), PAGE_16K)
     adt_pa = phys_base + adt_off
     adt_va = virt_base + adt_off
+    ba_len = 1152 if args.profile == "b" else 736
+
+    ramdisk_bytes: bytes | None = None
+    ramdisk_pa: int | None = None
+    ramdisk_size: int | None = None
+    # Pre-compute ADT size so we know exact ramdisk_pa before writing ADT.
+    dummy_adt = build_adt(
+        profile=args.profile,
+        phys_base=phys_base,
+        managed_mem=managed_mem,
+        dram_size=dram_size,
+        timebase_hz=args.timebase_hz,
+        cmdline=args.cmdline,
+        panic_pa=panic_pa,
+        ramdisk_pa=0 if args.ramdisk is not None else None,
+        ramdisk_size=0 if args.ramdisk is not None else None,
+    )
+    ba_off = align_up(adt_off + len(dummy_adt), PAGE_16K)
+    ba_pa = phys_base + ba_off
+    top_of_kernel_data = phys_base + align_up(ba_off + ba_len, PAGE_16K)
+
+    if args.ramdisk is not None:
+        raw_rd = args.ramdisk.read_bytes()
+        rd_aligned_len = align_up(len(raw_rd), PAGE_16K)
+        ramdisk_bytes = raw_rd + b"\x00" * (rd_aligned_len - len(raw_rd))
+        rd_off = align_up(ba_off + ba_len, PAGE_16K)
+        ramdisk_pa = phys_base + rd_off
+        ramdisk_size = rd_aligned_len
+        top_of_kernel_data = phys_base + rd_off + rd_aligned_len
+
     adt = build_adt(
         profile=args.profile,
         phys_base=phys_base,
@@ -556,14 +591,12 @@ def main() -> int:
         timebase_hz=args.timebase_hz,
         cmdline=args.cmdline,
         panic_pa=panic_pa,
+        ramdisk_pa=ramdisk_pa,
+        ramdisk_size=ramdisk_size,
     )
+    assert len(adt) == len(dummy_adt)
     img_buf.extend(b"\x00" * (adt_off - len(img_buf)))
     img_buf.extend(adt)
-
-    ba_off = align_up(len(img_buf), PAGE_16K)
-    ba_pa = phys_base + ba_off
-    ba_len = 1152 if args.profile == "b" else 736
-    top_of_kernel_data = phys_base + align_up(ba_off + ba_len, PAGE_16K)
 
     boot_args = build_boot_args(
         profile=args.profile,
@@ -579,6 +612,10 @@ def main() -> int:
     assert len(boot_args) == ba_len
     img_buf.extend(b"\x00" * (ba_off - len(img_buf)))
     img_buf.extend(boot_args)
+    if ramdisk_bytes is not None:
+        rd_off = ramdisk_pa - phys_base
+        img_buf.extend(b"\x00" * (rd_off - len(img_buf)))
+        img_buf.extend(ramdisk_bytes)
     total_img_len = align_up(len(img_buf), PAGE_16K)
     img_buf.extend(b"\x00" * (total_img_len - len(img_buf)))
 
@@ -611,6 +648,8 @@ def main() -> int:
         "adt_len": len(adt),
         "boot_args_pa": f"0x{ba_pa:x}",
         "boot_args_len": len(boot_args),
+        "ramdisk_pa": f"0x{ramdisk_pa:x}" if ramdisk_pa is not None else None,
+        "ramdisk_size": ramdisk_size,
         "top_of_kernel_data": f"0x{top_of_kernel_data:x}",
         "img_bytes": len(img_buf),
         "ro_ranges": [[f"0x{s:x}", f"0x{e:x}"] for s, e in ro_ranges],

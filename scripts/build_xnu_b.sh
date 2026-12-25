@@ -7,7 +7,7 @@
 # elkir0/darwintv (https://github.com/elkir0/darwintv), MIT License:
 # Copyright (c) 2026 DarwinTV contributors. See LICENSES/DarwinTV-MIT.txt.
 #
-# Uses Apple's published sources (xnu, AvailabilityVersions, libdispatch) and Xcode 27.3.
+# Uses Apple's published sources (xnu, AvailabilityVersions, libdispatch, libpthread) and Xcode 27.3.
 # No KDK is used. The only Apple-built archive linked into the kernel is
 # libclang_rt.cc_kext.a, the compiler runtime that ships with Xcode.
 set -euo pipefail
@@ -44,6 +44,7 @@ die() {
 [ -e "$XNU/.git" ] || die "third_party/xnu-b is not a git clone of xnu-12377.121.6 (README, step 1)"
 [ -f "$SRC/AvailabilityVersions/availability.pl" ] || die "third_party/xnu-deps-b/src/AvailabilityVersions is missing (README, step 1)"
 [ -f "$SRC/libdispatch/src/firehose/firehose_buffer.c" ] || die "third_party/xnu-deps-b/src/libdispatch is missing (README, step 1)"
+[ -f "$SRC/libpthread-539.100.4/kern/kern_init.c" ] || die "third_party/xnu-deps-b/src/libpthread-539.100.4 is missing (README, step 1)"
 [ -d "$TRUSTCACHE" ] || die "third_party/xnu-a/EXTERNAL_HEADERS/TrustCache is missing (README, step 1)"
 [ -x "$PYTHON" ] || die "$PYTHON not found; install Homebrew's python or set PYTHON=/path/to/python3"
 
@@ -213,6 +214,69 @@ echo "==> building libfirehose_kernel.a ($XNU_ARCH)"
     "-isystem$CLANG_INC" \
     -o "$BUILD/firehose/firehose_buffer.o" "$SRC/libdispatch/src/firehose/firehose_buffer.c"
 "$LIBTOOL" -static -o "$KLIBS/libfirehose_kernel.a" "$BUILD/firehose/firehose_buffer.o"
+
+# Build libpthread_kern.a (kernel half of libpthread-539.100.4, adapted from
+# elkir0/darwintv scripts/xnu/deps.sh for PLATFORM=MacOSX).
+FRAME_COMPONENTS=(osfmk bsd libkern iokit pexpert libsa security san)
+FRAME_UNIFDEF=(
+    -DXNU_PLATFORM_MacOSX
+    -UXNU_PLATFORM_iPhoneOS -UXNU_PLATFORM_DriverKit -UXNU_PLATFORM_iPhoneSimulator
+    -UXNU_PLATFORM_iPhoneNanoSimulator -UXNU_PLATFORM_tvSimulator -UXNU_PLATFORM_AppleTVSimulator
+    -UXNU_PLATFORM_WatchSimulator -UXNU_PLATFORM_iPhoneOSNano -UXNU_PLATFORM_tvOS
+    -UXNU_PLATFORM_AppleTVOS -UXNU_PLATFORM_WatchOS -UXNU_PLATFORM_BridgeOS
+    -UMACH_KERNEL_PRIVATE -UBSD_KERNEL_PRIVATE -UIOKIT_KERNEL_PRIVATE -ULIBKERN_KERNEL_PRIVATE
+    -ULIBSA_KERNEL_PRIVATE -UPEXPERT_KERNEL_PRIVATE -UXNU_KERNEL_PRIVATE
+    -DKERNEL_PRIVATE -DKERNEL -DPRIVATE -UDRIVERKIT -UEXCLAVEKIT -UEXCLAVECORE -UMODULES_SUPPORTED -USCHED_TEST_HARNESS -U_OPEN_SOURCE_ -U__OPEN_SOURCE__
+)
+FRAME_DIR="$BUILD/kernel_private"
+FRAME_STAMP="$BUILD/kernel_private.stamp"
+if [ ! -f "$FRAME_STAMP" ] || [ "$(cat "$FRAME_STAMP")" != "${FRAME_UNIFDEF[*]}" ] || \
+   [ -n "$(find "$HDRS" -type f -newer "$FRAME_STAMP" -print -quit)" ]; then
+    echo "==> generating Kernel.framework private headers for libpthread_kern.a"
+    rm -rf "$FRAME_DIR"
+    mkdir -p "$FRAME_DIR"
+    for comp in "${FRAME_COMPONENTS[@]}"; do
+        [ -d "$HDRS/$comp" ] && cp -R "$HDRS/$comp" "$FRAME_DIR/$comp"
+    done
+    while IFS= read -r -d '' f; do
+        if "$UNIFDEF" "${FRAME_UNIFDEF[@]}" "$f" >"$f.unifdef"; then
+            rm -f "$f.unifdef"
+        elif [ $? -eq 1 ]; then
+            mv -f "$f.unifdef" "$f"
+        else
+            die "unifdef failed on ${f#"$FRAME_DIR/"}"
+        fi
+    done < <(find "$FRAME_DIR" -type f -name '*.h' -print0)
+    echo "${FRAME_UNIFDEF[*]}" >"$FRAME_STAMP"
+fi
+
+LP="$SRC/libpthread-539.100.4"
+PTH_OBJ="$BUILD/pthread"
+mkdir -p "$PTH_OBJ"
+PTH_CFLAGS=(
+    -arch "$XNU_ARCH" -c -Os -mkernel -nostdinc -fno-builtin -fno-common -std=gnu11
+    $PREFIX_MAP_FLAGS
+    -isysroot "$mac_sdk" -mmacosx-version-min="$mac_ver"
+    -Wno-int-conversion -Wno-sign-conversion -Wno-implicit-int-conversion -Wno-packed
+    -DKERNEL=1 -DKERNEL_PRIVATE=1 -DPRIVATE=1
+    -DXNU_KERNEL_PRIVATE=1 -DMACH_KERNEL_PRIVATE=1 -DABSOLUTETIME_SCALAR_TYPE
+    -DNEEDS_SCHED_CALL_T -D__PTHREAD_EXPOSE_INTERNALS__
+    "-I$LP" "-I$LP/private" "-I$LP/include"
+)
+for comp in "${FRAME_COMPONENTS[@]}"; do
+    [ -d "$FRAME_DIR/$comp" ] && PTH_CFLAGS+=("-I$FRAME_DIR/$comp")
+done
+PTH_CFLAGS+=("-I$XNU/EXTERNAL_HEADERS" "-isystem$CLANG_INC" "-isystem$mac_sdk/usr/include")
+echo "==> building libpthread_kern.a ($XNU_ARCH)"
+PTH_OBJECTS=()
+for f in kern_init kern_support kern_synch; do
+    "$CC" "${PTH_CFLAGS[@]}" -o "$PTH_OBJ/$f.o" "$LP/kern/$f.c"
+    PTH_OBJECTS+=("$PTH_OBJ/$f.o")
+done
+printf '_pthread_start\n' >"$PTH_OBJ/exported_symbols"
+"$(xcrun -sdk macosx -find ld)" -r -arch "$XNU_ARCH" -o "$PTH_OBJ/libpthread_kern.o" \
+    "${PTH_OBJECTS[@]}" -exported_symbols_list "$PTH_OBJ/exported_symbols"
+"$LIBTOOL" -static -o "$KLIBS/libpthread_kern.a" "$PTH_OBJ/libpthread_kern.o"
 
 echo "==> building XNU Target B ($KERNEL_CONFIGS $ARCH_CONFIGS $MACHINE_CONFIGS, $XNU_ARCH, -j$JOBS)"
 /usr/bin/make -C "$XNU" -j"$JOBS" "${MAKE_ARGS[@]}" build >"$LOGS/build.log" 2>&1 || {

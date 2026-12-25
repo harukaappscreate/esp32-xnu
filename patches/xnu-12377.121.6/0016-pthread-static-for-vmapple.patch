@@ -1,0 +1,89 @@
+Link the kernel half of libpthread statically into the VMAPPLE kernel image.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: patches/0022-pthread-the-kernel-half-of-libpthread-in-the-kernel-image.patch
+of elkir0/darwintv, Copyright (c) 2026 DarwinTV contributors
+(https://github.com/elkir0/darwintv; its patches/ are APSL 2.0)
+
+Portions Copyright (c) 1999-2024 Apple Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -380,6 +380,7 @@
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/pthread_static.c		standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+diff --git a/bsd/pthread/pthread_static.c b/bsd/pthread/pthread_static.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/pthread/pthread_static.c
+@@ -0,0 +1,33 @@
++/*
++ * Copyright (c) 2026 DarwinTV contributors, haruka_apps.
++ *
++ * Apple Public Source License 2.0 (http://www.opensource.apple.com/apsl/).
++ * Adapted from bsd/pthread/pthread_static.c of elkir0/darwintv (patch 0022).
++ *
++ * The kernel half of libpthread linked statically into the kernel image for
++ * VMAPPLE, which boots without kexts (no pthread.kext). Calls pthread_start()
++ * once during EARLY_BOOT before machine_lockdown() seals pthread_functions.
++ */
++
++#include <mach/kmod.h>
++#include <kern/debug.h>
++#include <kern/startup.h>
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_VMAPPLE)
++
++extern kern_return_t pthread_start(kmod_info_t *info, void *data);
++
++__startup_func
++static void
++pthread_static_start(void)
++{
++	kern_return_t result = pthread_start(NULL, NULL);
++	if (result != KERN_SUCCESS) {
++		panic("pthread kernel component failed to start: %d", result);
++	}
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, pthread_static_start);
++
++#endif /* ARM64_BOARD_CONFIG_VMAPPLE */
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -1149,6 +1149,9 @@
+ #
+ LD_KERNEL_LIBS	   = -lcc_kext
+ LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
++ifeq ($(CURRENT_MACHINE_CONFIG),VMAPPLE)
++LD_KERNEL_ARCHIVES += -lpthread_kern
++endif
+ 
+ #
+ # Derive SPTM/TXM and Exclaves enablement from the EDM properties.

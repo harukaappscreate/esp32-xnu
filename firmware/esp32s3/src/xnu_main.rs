@@ -2,18 +2,20 @@
 //!
 //! Copyright (c) 2026 haruka_apps. MIT License.
 //!
-//! Runs completely without an SD card:
+//! Runs completely without an SD card (Plan A: in-PSRAM LZ4 compression):
 //! - XNU image lives in the `xnu_img` flash partition at offset `0x110000` and is
 //!   mapped read-only via `cache_dbus_mmu_set` (Flash XIP).
-//! - Writable guest 16 KiB pages are allocated lazily (Copy-on-Write / zero-fill)
-//!   inside the 8 MiB Octal PSRAM.
+//! - 8 MiB Octal PSRAM (512 × 16 KiB pages) holds `HOT_FRAMES` uncompressed hot
+//!   frames plus a compacting LZ4 compressed arena and a 16 KiB scratch page.
+//! - Evicted all-zero or Flash-identical pages are dropped (0 bytes stored).
+//! - Every compressed reload verifies a 64-bit FNV-1a checksum and halts immediately
+//!   on any mismatch (`MemFault::DecompressCorrupt`).
 //! - Any write to strictly immutable Flash RO ranges halts immediately with
 //!   step, PC, VA, PA, size, and value shown on both ILI9341 LCD and USB serial.
-//! - Every 100,000 instructions, a full-register FNV-1a checksum (`PC`, `SP`,
+//! - Every 5,000,000 instructions, a full-register FNV-1a checksum (`PC`, `SP`,
 //!   `PSTATE`, `X0..X30`, `V0..V31`) is compared against PC golden values.
-//! - After reaching the banner, repeats the delimited serial log and a lossless
-//!   Base64 PAL8_RLE1 dump of the exact 320x240 LCD pixels every 10 seconds so
-//!   both text log and PNG screenshot can be exported without photos/videos.
+//! - After reaching `hello from haruka_apps`, repeats the delimited serial log and
+//!   a lossless Base64 PAL8_RLE1 dump of the exact 320x240 LCD pixels every 10 s.
 
 #![no_std]
 #![no_main]
@@ -43,7 +45,9 @@ use esp_println::Printer;
 
 use aarch64_core::{Cpu, MemFault, StepError, TimerSource, VirtualTimer, ZeroHvcHandler};
 use vmapple_machine::pl011::Pl011Sink;
-use vmapple_machine::{SparseBootRam, VmAppleBus};
+use vmapple_machine::{CompressedMeta, CompressedSparseRam, VmAppleBus};
+
+static mut RAM_META: CompressedMeta = CompressedMeta::zeroed();
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -251,9 +255,9 @@ fn main() -> ! {
     let mut lcd = Console::new(spi, dc, rst, tx_buf);
     lcd.init();
 
-    log_and_show(&mut lcd, CYAN, "=== esp32-xnu 0.4.0 (XNU 25.5.0) ===");
+    log_and_show(&mut lcd, CYAN, "=== esp32-xnu 0.5.0 (XNU 25.5.0) ===");
     let mut line = Line::new();
-    let _ = write!(line, "fw={} no-SD rst={:?}", env!("CARGO_PKG_VERSION"), reason);
+    let _ = write!(line, "fw={} lz4-PSRAM no-SD rst={:?}", env!("CARGO_PKG_VERSION"), reason);
     log_and_show(&mut lcd, WHITE, line.as_str());
 
     // Initialize 8 MiB Octal PSRAM (explicit 40 MHz flash & RAM clock guardrail).
@@ -332,33 +336,42 @@ fn main() -> ! {
         halt_with_lcd(&mut lcd, &["ERR: PSRAM test failed"]);
     }
 
-    // Place Cpu and SparseBootRam page table on the reclaimed internal DRAM heap.
+    // Place Cpu and CompressedSparseRam on the reclaimed internal DRAM heap,
+    // with the ~31 KiB metadata table placed directly in static `.bss`.
     let psram_pool: &'static mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(psram_ptr, psram_size)
+    };
+    let meta_ref: &'static mut CompressedMeta = unsafe {
+        &mut *core::ptr::addr_of_mut!(RAM_META)
     };
     let mut cpu = Box::new(Cpu::new());
     cpu.pc = xnu_layout::KERNEL_ENTRY_PA;
     cpu.x[0] = xnu_layout::BOOT_ARGS_PA;
     cpu.set_pstate(0x0000_03C5);
 
-    let ram = SparseBootRam::new(
+    let ram = CompressedSparseRam::new(
         xnu_layout::RAM_BASE,
         xnu_layout::RAM_SIZE,
         xnu_layout::PHYS_BASE,
         flash_img,
         xnu_layout::IMMUTABLE_RO_RANGES,
         psram_pool,
+        meta_ref,
+        xnu_layout::HOT_FRAMES,
     );
-    let max_slots = ram.max_slots;
+    let hot_cap = ram.hot_cap;
+    let pool_pages = ram.pool_total_pages;
     let mut bus = Box::new(VmAppleBus::new(ram, SerialMirrorSink));
 
     line = Line::new();
     let _ = write!(
         line,
-        "MEM cpu={}B bus={}B pool={}pg",
+        "MEM cpu={}B bus={}B meta={}B hot={}p pool={}p",
         core::mem::size_of::<Cpu>(),
-        core::mem::size_of::<SparseBootRam<'static>>(),
-        max_slots
+        core::mem::size_of::<CompressedSparseRam<'static>>(),
+        core::mem::size_of::<CompressedMeta>(),
+        hot_cap,
+        pool_pages
     );
     log_serial_only(line.as_str());
 
@@ -369,8 +382,9 @@ fn main() -> ! {
     };
     let mut hvc = ZeroHvcHandler;
 
-    log_and_show(&mut lcd, CYAN, "Booting XNU 25.5.0 -> BSD Copyright...");
-    let progress_row = lcd.reserve_line(YELLOW, "0.0M/92.1M (0%) initializing...");
+    log_and_show(&mut lcd, CYAN, "Booting XNU 25.5.0 -> hello...");
+    let progress_row = lcd.reserve_line(YELLOW, "0.0M/128.1M (0%) initializing...");
+    let mem_row = lcd.reserve_line(YELLOW, "FRM 0+0/512p SW out=0 in=0");
 
     let t_wall = Instant::now();
     let mut t_seg = Instant::now();
@@ -380,11 +394,12 @@ fn main() -> ! {
     let mut fiq_count: u64 = 0;
     let mut banner_shown = false;
     let mut vm_page_shown = false;
+    let mut bsd_copy_shown = false;
     let target_insns: u64 = xnu_layout::FINAL_BANNER_INSNS;
     let max_insns: u64 = target_insns.saturating_add(5_000_000);
 
     loop {
-        if (cpu.sys.daif & 0x40) == 0 && (cpu.sys.cntv_ctl_el0 & 3) == 1 {
+        if (cpu.el == 0 || (cpu.sys.daif & 0x40) == 0) && (cpu.sys.cntv_ctl_el0 & 3) == 1 {
             let fiq = bus.fiq_pending(&cpu.sys, timer.peek_cntvct(cpu.insns));
             if cpu.maybe_take_fiq(fiq) {
                 fiq_count += 1;
@@ -404,6 +419,19 @@ fn main() -> ! {
                     let _ = write!(l4, "PA=0x{:016X} sz={}", pa, size);
                     let mut l5 = Line::new();
                     let _ = write!(l5, "VAL=0x{:016X}", val);
+                    halt_with_lcd(&mut lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str(), l5.as_str()]);
+                }
+                StepError::Memory(MemFault::DecompressCorrupt { pa, expected, got }) => {
+                    let mut l1 = Line::new();
+                    let _ = write!(l1, "ERR: LZ4 CORRUPT @ {}", step_num);
+                    let mut l2 = Line::new();
+                    let _ = write!(l2, "PC=0x{:016X}", cpu.pc);
+                    let mut l3 = Line::new();
+                    let _ = write!(l3, "PA=0x{:016X}", pa);
+                    let mut l4 = Line::new();
+                    let _ = write!(l4, "EXP=0x{:016X}", expected);
+                    let mut l5 = Line::new();
+                    let _ = write!(l5, "GOT=0x{:016X}", got);
                     halt_with_lcd(&mut lcd, &[l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str(), l5.as_str()]);
                 }
                 other => {
@@ -438,26 +466,45 @@ fn main() -> ! {
             }
             t_seg = Instant::now();
         }
+        if !bsd_copy_shown && bus.uart.bsd_copy_seen {
+            emu_us += t_seg.elapsed().as_micros();
+            bsd_copy_shown = true;
+            if let Some(bsd_copy) = bus.uart.bsd_copy_str() {
+                lcd.print_wrapped(GREEN, bsd_copy);
+            }
+            t_seg = Instant::now();
+        }
 
         if insns % 500_000 == 0 {
             emu_us += t_seg.elapsed().as_micros();
             let ips = (insns * 1_000_000) / emu_us.max(1);
             let pct = ((insns * 100) / target_insns.max(1)).min(99);
             let el_s = t_wall.elapsed().as_millis() / 1000;
+            let comp_pages = (bus.ram.live_comp_bytes + 16383) / 16384;
             line = Line::new();
             let _ = write!(
                 line,
-                "{}.{}M/{}.{}M ({}%) {}k/s {}pg {}s",
+                "{}.{}M/{}.{}M ({}%) {}k/s {}s",
                 insns / 1_000_000,
                 (insns % 1_000_000) / 100_000,
                 target_insns / 1_000_000,
                 (target_insns % 1_000_000) / 100_000,
                 pct,
                 ips / 1000,
-                bus.ram.allocated_slots,
                 el_s
             );
             lcd.set_line(progress_row, YELLOW, line.as_str());
+            line = Line::new();
+            let _ = write!(
+                line,
+                "FRM {}+{}/{}p SW out={} in={}",
+                bus.ram.hot_used,
+                comp_pages,
+                bus.ram.pool_total_pages,
+                bus.ram.evictions_total,
+                bus.ram.reloads_total
+            );
+            lcd.set_line(mem_row, YELLOW, line.as_str());
             t_seg = Instant::now();
         }
 
@@ -482,21 +529,26 @@ fn main() -> ! {
                 chk_idx += 1;
             }
             let ips = (insns * 1_000_000) / emu_us.max(1);
+            let comp_pages = (bus.ram.live_comp_bytes + 16383) / 16384;
             line = Line::new();
             let _ = write!(
                 line,
-                "CHK {}M OK pc=0x{:016X} chk=0x{:016X} {} ips fiq={}",
+                "CHK {}M OK pc=0x{:016X} chk=0x{:016X} {} ips fiq={} p={}+{} out={} in={}",
                 insns / 1_000_000,
                 cpu.pc,
                 chk,
                 ips,
-                fiq_count
+                fiq_count,
+                bus.ram.hot_used,
+                comp_pages,
+                bus.ram.evictions_total,
+                bus.ram.reloads_total
             );
             log_serial_only(line.as_str());
             t_seg = Instant::now();
         }
 
-        if bus.uart.bsd_copy_seen {
+        if bus.uart.hello_seen {
             emu_us += t_seg.elapsed().as_micros();
             let wall_us = t_wall.elapsed().as_micros();
             let final_chk = cpu.reg_checksum();
@@ -521,9 +573,12 @@ fn main() -> ! {
 
             let ips_emu = (insns * 1_000_000) / emu_us.max(1);
             let ips_wall = (insns * 1_000_000) / wall_us.max(1);
+            let comp_pages = (bus.ram.live_comp_bytes + 16383) / 16384;
+            let pk_comp_pages = (bus.ram.peak_comp_bytes + 16383) / 16384;
             let banner = bus.uart.banner_str().unwrap_or("(none)");
             let vm_page = bus.uart.vm_page_str().unwrap_or("(none)");
             let bsd_copy = bus.uart.bsd_copy_str().unwrap_or("(none)");
+            let hello = bus.uart.hello_str().unwrap_or("(none)");
 
             line = Line::new();
             let _ = write!(
@@ -535,9 +590,22 @@ fn main() -> ! {
             );
             lcd.set_line(progress_row, GREEN, line.as_str());
 
+            line = Line::new();
+            let _ = write!(
+                line,
+                "FRM {}+{}/{}p SW out={} in={}",
+                bus.ram.hot_used,
+                comp_pages,
+                bus.ram.pool_total_pages,
+                bus.ram.evictions_total,
+                bus.ram.reloads_total
+            );
+            lcd.set_line(mem_row, GREEN, line.as_str());
+
             log_serial_only(banner);
             log_serial_only(vm_page);
-            log_and_show_wrapped(&mut lcd, GREEN, bsd_copy);
+            log_serial_only(bsd_copy);
+            log_and_show_wrapped(&mut lcd, GREEN, hello);
 
             line = Line::new();
             let _ = write!(
@@ -564,22 +632,53 @@ fn main() -> ! {
             line = Line::new();
             let _ = write!(
                 line,
-                "PSRAM={}/{}pg ({}KB cow={} z={})",
-                bus.ram.allocated_slots,
-                bus.ram.max_slots,
-                (bus.ram.allocated_slots as usize) * 16,
-                bus.ram.cow_copies,
-                bus.ram.zero_allocs
+                "MEM pk={}/{}p h={} c={}p ({}KB)",
+                bus.ram.peak_total_pages,
+                bus.ram.pool_total_pages,
+                bus.ram.hot_used,
+                pk_comp_pages,
+                bus.ram.peak_comp_bytes / 1024
             );
             log_and_show(&mut lcd, WHITE, line.as_str());
 
-            // RO_ERR is a constant, not a counter: a write to an immutable Flash range halts
-            // the loop above, so a run that gets here had none.
+            // Detailed swap/verify stats on serial, compact summary on LCD.
             line = Line::new();
             let _ = write!(
                 line,
-                "IO r={} w={} tx={}B RO_ERR=0",
-                bus.io_reads, bus.io_writes, bus.uart.tx_bytes
+                "SW out={}(z{} f{}) in={} ok={} RO=0",
+                bus.ram.evictions_total,
+                bus.ram.evict_zero,
+                bus.ram.evict_flash,
+                bus.ram.reloads_total,
+                bus.ram.verify_ok
+            );
+            lcd.print_line(WHITE, line.as_str());
+            line = Line::new();
+            let _ = write!(
+                line,
+                "SW evict={} (z={} fl={} cmp={} raw={}) reload={} (z={} fl={} dec={} raw={}) compact={} verify_ok={} cow={} z={}",
+                bus.ram.evictions_total,
+                bus.ram.evict_zero,
+                bus.ram.evict_flash,
+                bus.ram.evict_comp,
+                bus.ram.evict_raw,
+                bus.ram.reloads_total,
+                bus.ram.reload_zero,
+                bus.ram.reload_flash,
+                bus.ram.reload_decomp,
+                bus.ram.reload_raw,
+                bus.ram.compactions,
+                bus.ram.verify_ok,
+                bus.ram.cow_copies,
+                bus.ram.zero_allocs
+            );
+            log_serial_only(line.as_str());
+
+            line = Line::new();
+            let _ = write!(
+                line,
+                "IO r={} w={} tx={}B cmp={}",
+                bus.io_reads, bus.io_writes, bus.uart.tx_bytes, bus.ram.compactions
             );
             log_and_show(&mut lcd, WHITE, line.as_str());
 

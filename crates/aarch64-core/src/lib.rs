@@ -140,14 +140,14 @@ mod tests {
         cpu.sys.ttbr1_el1 = 0x10000;
         cpu.sys.mair_el1 = 0xFF;
         cpu.sys.sctlr_el1 = 0x30D0_0801; // M=1
-        // VA = 0xfffffe00_0700_4123 -> L2 idx = (va >> 25) & 0x7FF, L3 idx = (va >> 14) & 0x7FF
-        let va: u64 = 0xFFFF_FE00_0700_4123;
+        // VA = 0xffffffff_0700_4123 (canonical for T1SZ=28, 36-bit VA) -> L2 idx = (va >> 25) & 0x7FF, L3 idx = (va >> 14) & 0x7FF
+        let va: u64 = 0xFFFF_FFFF_0700_4123;
         let l2_idx = (va >> 25) & 0x7FF;
         let l3_idx = (va >> 14) & 0x7FF;
         // L2 table entry -> L3 table at 0x14000
         ram.write_u64(0x10000 + l2_idx * 8, 0x14000 | 0b11).unwrap();
-        // L3 page entry -> PA 0x18000, attr_idx=0, SH=3
-        ram.write_u64(0x14000 + l3_idx * 8, 0x18000 | (3 << 8) | 0b11).unwrap();
+        // L3 page entry -> PA 0x18000, AF=1, attr_idx=0, SH=3
+        ram.write_u64(0x14000 + l3_idx * 8, 0x18000 | (1 << 10) | (3 << 8) | 0b11).unwrap();
         assert_eq!(cpu.translate(&mut ram, va).unwrap(), 0x18123);
         let par = mmu::at_s1e1r(&mut ram, &cpu.sys, va);
         assert_eq!(par, 0xFF00_0000_0001_8B80);
@@ -304,5 +304,154 @@ mod tests {
         cpu.x[10] = 0xABCD_0000_0000_0000;
         cpu.step_with_opcode(0xB358_8E8A, &mut ram, &mut t, &mut h).unwrap();
         assert_eq!(cpu.x[10], 0xABCD_0000_0000_0000);
+    }
+
+    #[test]
+    fn v050_exception_clears_uao_dit_and_fpcr_ebf() {
+        let mut cpu = Cpu::new();
+        let mut ram = TestRam::new(0x1000);
+        let mut t = VirtualTimer::default();
+        let mut h = ZeroHvcHandler;
+        cpu.sys.vbar_el1 = 0xFFFF_FE00_0745_9000;
+
+        // FPCR bit 13 (EBF) writable while trap enables (0x9F00) stay RAZ/WI.
+        cpu.sys.write(sysreg::sys_id(3, 3, 4, 4, 0), 0xBF00, 0, &mut t);
+        assert_eq!(cpu.sys.read(sysreg::sys_id(3, 3, 4, 4, 0), 0, &mut t), 0x2000);
+
+        // Exception entry clears UAO and DIT while preserving them in SPSR_EL1 for ERET.
+        cpu.pc = 0x2000;
+        cpu.sp_el1 = 0x9000;
+        cpu.sp = 0x5000;
+        cpu.sp_sel = 0;
+        cpu.sys.uao = 1 << 23;
+        cpu.sys.dit = 1 << 24;
+        cpu.sys.daif = 0;
+        cpu.take_fiq();
+        assert_eq!(cpu.sys.uao, 0);
+        assert_eq!(cpu.sys.dit, 0);
+        assert_eq!(cpu.sys.spsr_el1 & ((1 << 23) | (1 << 24)), (1 << 23) | (1 << 24));
+        cpu.step_with_opcode(0xD69F_03E0, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.sys.uao, 1 << 23);
+        assert_eq!(cpu.sys.dit, 1 << 24);
+        assert_eq!(cpu.el, 1);
+
+        // EL0 FIQ enters VBAR+0x500 and ERET returns to EL0 with SP0.
+        cpu.el = 0;
+        cpu.sp_sel = 0;
+        cpu.sp = 0x3000;
+        cpu.sp_el1 = 0x9000;
+        cpu.pc = 0x100004;
+        cpu.enter_el1_exception(0x400, 0x100008, Some(0x5600_0080), Some(0));
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9400);
+        assert_eq!(cpu.el, 1);
+        assert_eq!(cpu.sp_sel, 1);
+        assert_eq!(cpu.sp, 0x9000);
+        assert_eq!(cpu.sys.esr_el1, 0x5600_0080);
+        assert_eq!(cpu.sys.uao, 0);
+        assert_eq!(cpu.sys.dit, 0);
+        cpu.step_with_opcode(0xD69F_03E0, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.el, 0);
+        assert_eq!(cpu.sp_sel, 0);
+        assert_eq!(cpu.sp, 0x3000);
+        assert_eq!(cpu.pc, 0x100008);
+    }
+
+    #[test]
+    fn v050_el0_svc_fiq_mmu_pan_asid_and_abort() {
+        let mut cpu = Cpu::new();
+        let mut ram = TestRam::new(0x0);
+        let mut t = VirtualTimer::default();
+        let mut h = ZeroHvcHandler;
+        cpu.sys.vbar_el1 = 0xFFFF_FE00_0745_9000;
+
+        // Build a minimal 16 KiB Stage-1 TTBR0 table at PA 0x4000 (L2 -> L3 at 0x8000).
+        // TCR_EL1: T0SZ=25 (VA bits = 39, L2 start for 16 KiB), TG0=0b10 (16 KiB), EPD1=1.
+        // Wait: 16 KiB L2 covers 32 MiB/entry (bit 25..35), L3 covers 16 KiB/entry (bit 14..24).
+        // T0SZ=28 -> va_bits=36 -> starts at L2 (36 > 25).
+        cpu.sys.tcr_el1 = 28 | (0b10 << 14) | (1 << 23);
+        cpu.sys.sctlr_el1 = 1; // M=1
+        // ASID=1, TTBR0 base = 0x4000
+        cpu.sys.ttbr0_el1 = (1u64 << 48) | 0x4000;
+        // L2[0] -> table at 0x8000
+        ram.write_u64(0x4000, 0x8000 | 0b11).unwrap();
+        // L3[0] (VA 0x0000): EL0+EL1 RW, nG=1, AF=1, PA 0x0000 (UXN=0, PXN=1)
+        let desc_el0_rw = 0x0000 | (1 << 11) | (1 << 10) | (0b01 << 6) | (1 << 53) | 0b11;
+        ram.write_u64(0x8000, desc_el0_rw).unwrap();
+        // L3[1] (VA 0x4000): EL0+EL1 RO, nG=1, AF=1, PA 0x4000 (UXN=1, PXN=1)
+        let desc_el0_ro = 0x4000 | (1 << 11) | (1 << 10) | (0b11 << 6) | (1 << 54) | (1 << 53) | 0b11;
+        ram.write_u64(0x8008, desc_el0_ro).unwrap();
+
+        // EL0 FIQ is taken even when PSTATE.F=1 -> VBAR+0x500.
+        cpu.el = 0;
+        cpu.sp_sel = 0;
+        cpu.sp = 0x1000;
+        cpu.sp_el1 = 0xC000;
+        cpu.pc = 0x100;
+        cpu.sys.daif = 1 << 6;
+        assert!(cpu.maybe_take_fiq(true));
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9500);
+        assert_eq!(cpu.el, 1);
+        assert_eq!(cpu.sp, 0xC000);
+        assert_eq!(cpu.sp_el0, 0x1000);
+
+        // EL0 SVC #0x80 -> VBAR+0x400, ESR=0x5600_0080, ELR=pc+4.
+        cpu.step_with_opcode(0xD69F_03E0, &mut ram, &mut t, &mut h).unwrap(); // ERET back to EL0
+        assert_eq!(cpu.el, 0);
+        cpu.step_with_opcode(0xD400_1001, &mut ram, &mut t, &mut h).unwrap(); // svc #0x80
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9400);
+        assert_eq!(cpu.sys.esr_el1, 0x5600_0080);
+        assert_eq!(cpu.sys.elr_el1, 0x104);
+
+        // ASID isolation: switching TTBR0 ASID to 2 and reading L3[0] works via table,
+        // while stale ASID=1 TLB entry does not match if descriptor is unmapped.
+        assert_eq!(cpu.translate_ex(&mut ram, 0x10, mmu::AccessType::Read, true).unwrap(), 0x10);
+        ram.write_u64(0x8000, 0).unwrap(); // unmap in table without TLBI
+        // Still cached for ASID=1:
+        assert_eq!(cpu.translate_ex(&mut ram, 0x10, mmu::AccessType::Read, true).unwrap(), 0x10);
+        // Switch to ASID=2 directly (keep TLB to test tag check):
+        cpu.sys.ttbr0_el1 = (2u64 << 48) | 0x4000;
+        assert!(matches!(
+            cpu.translate_ex(&mut ram, 0x10, mmu::AccessType::Read, true),
+            Err(MemFault::TranslationFault { va: 0x10, level: 3 })
+        ));
+        // Restore L3[0] and ASID=1.
+        ram.write_u64(0x8000, desc_el0_rw).unwrap();
+        cpu.sys.ttbr0_el1 = (1u64 << 48) | 0x4000;
+        cpu.tlb.flush_all();
+
+        // PAN blocks EL1 LDR from EL0 page -> DABT to VBAR+0x200 with no post-index writeback.
+        cpu.el = 1;
+        cpu.set_sp_sel(1);
+        cpu.sp = 0xC000;
+        cpu.sys.pan = 1 << 22;
+        cpu.sys.uao = 0;
+        cpu.pc = 0x2000;
+        cpu.x[1] = 0x20;
+        // ldrb w0, [x1], #1 (0x38401420)
+        cpu.step_with_opcode(0x3840_1420, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9200);
+        assert_eq!(cpu.sys.far_el1, 0x20);
+        assert_eq!(cpu.sys.esr_el1, (0x25 << 26) | (1 << 25) | 0x0F); // L3 permission fault, WnR=0
+        assert_eq!(cpu.x[1], 0x20); // post-index writeback must NOT happen on fault
+
+        // LDTR bypasses PAN when UAO=0.
+        ram.write_u32(0x40, 0x1234_5678).unwrap();
+        cpu.pc = 0x2004;
+        cpu.x[1] = 0x40;
+        // ldtr w0, [x1, #0] (0xB8400820)
+        cpu.step_with_opcode(0xB840_0820, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.pc, 0x2008);
+        assert_eq!(cpu.x[0], 0x1234_5678);
+
+        // EL0 store to RO page -> DABT to VBAR+0x400 with WnR=1, EC=0x24.
+        cpu.el = 0;
+        cpu.set_sp_sel(0);
+        cpu.pc = 0x200;
+        cpu.x[1] = 0x4008;
+        // str w0, [x1] (0xB9000020)
+        cpu.step_with_opcode(0xB900_0020, &mut ram, &mut t, &mut h).unwrap();
+        assert_eq!(cpu.pc, 0xFFFF_FE00_0745_9400);
+        assert_eq!(cpu.sys.far_el1, 0x4008);
+        assert_eq!(cpu.sys.esr_el1, (0x24 << 26) | (1 << 25) | (1 << 6) | 0x0F);
     }
 }

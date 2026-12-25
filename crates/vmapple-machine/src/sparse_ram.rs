@@ -78,6 +78,21 @@ impl<'a> SparseBootRam<'a> {
     }
 
     #[inline]
+    pub fn is_page_allocated(&self, page_idx: usize) -> bool {
+        page_idx < MAX_GUEST_PAGES && self.page_slot[page_idx] != UNALLOC
+    }
+
+    #[inline]
+    pub fn page_count(&self) -> usize {
+        (self.ram_size as usize).div_ceil(PAGE_SIZE)
+    }
+
+    #[inline]
+    pub fn ram_base(&self) -> u64 {
+        self.ram_base
+    }
+
+    #[inline]
     fn check_bounds(&self, pa: u64, len: usize) -> Result<usize, MemFault> {
         if pa < self.ram_base {
             return Err(MemFault::BusError { pa });

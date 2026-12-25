@@ -8,6 +8,7 @@ pub const PL011_SIZE: u64 = 0x1000;
 const BANNER_PREFIX: &[u8] = b"Darwin Kernel Version ";
 const VM_PAGE_PREFIX: &[u8] = b"vm_page_bootstrap:";
 const BSD_COPY_PREFIX: &[u8] = b"Copyright (c) 1982";
+const HELLO_PREFIX: &[u8] = b"hello from haruka_apps";
 
 /// Optional sink receiving bytes emitted on PL011 `UARTDR`.
 pub trait Pl011Sink {
@@ -38,6 +39,9 @@ pub struct Pl011 {
     pub bsd_copy_buf: [u8; 256],
     pub bsd_copy_len: usize,
     pub bsd_copy_seen: bool,
+    pub hello_buf: [u8; 256],
+    pub hello_len: usize,
+    pub hello_seen: bool,
     pub tx_bytes: u64,
 }
 
@@ -66,6 +70,9 @@ impl Pl011 {
             bsd_copy_buf: [0; 256],
             bsd_copy_len: 0,
             bsd_copy_seen: false,
+            hello_buf: [0; 256],
+            hello_len: 0,
+            hello_seen: false,
             tx_bytes: 0,
         }
     }
@@ -89,6 +96,14 @@ impl Pl011 {
     pub fn bsd_copy_str(&self) -> Option<&str> {
         if self.bsd_copy_seen {
             core::str::from_utf8(&self.bsd_copy_buf[..self.bsd_copy_len]).ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn hello_str(&self) -> Option<&str> {
+        if self.hello_seen {
+            core::str::from_utf8(&self.hello_buf[..self.hello_len]).ok()
         } else {
             None
         }
@@ -143,6 +158,11 @@ impl Pl011 {
                         self.bsd_copy_seen = true;
                         self.bsd_copy_len = self.line_len;
                         self.bsd_copy_buf[..self.line_len].copy_from_slice(&self.line_buf[..self.line_len]);
+                    }
+                    if !self.hello_seen && contains_bytes(&self.line_buf[..self.line_len], HELLO_PREFIX) {
+                        self.hello_seen = true;
+                        self.hello_len = self.line_len;
+                        self.hello_buf[..self.line_len].copy_from_slice(&self.line_buf[..self.line_len]);
                     }
                     self.line_len = 0;
                 } else if self.line_len < self.line_buf.len() {

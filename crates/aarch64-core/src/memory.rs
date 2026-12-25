@@ -5,10 +5,43 @@
 /// Fault raised by memory translation or physical bus access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemFault {
+    AddressSizeFault { va: u64, level: u8 },
     TranslationFault { va: u64, level: u8 },
-    PermissionFault { va: u64 },
+    AccessFlagFault { va: u64, level: u8 },
+    PermissionFault { va: u64, level: u8 },
     BusError { pa: u64 },
     ReadOnlyWrite { pa: u64, size: u8, val: u64 },
+    DecompressCorrupt { pa: u64, expected: u64, got: u64 },
+}
+
+impl MemFault {
+    /// Return the ARMv8-A DFSC/IFSC/FST code for architectural Stage-1 MMU faults,
+    /// or `None` for host/fatal errors (`BusError`, `ReadOnlyWrite`, `DecompressCorrupt`).
+    #[inline]
+    pub fn fsc(&self) -> Option<u8> {
+        match *self {
+            MemFault::AddressSizeFault { level, .. } => Some(0x00 | (level & 3)),
+            MemFault::TranslationFault { level, .. } => Some(0x04 | (level & 3)),
+            MemFault::AccessFlagFault { level, .. } => Some(0x08 | (level & 3)),
+            MemFault::PermissionFault { level, .. } => Some(0x0C | (level & 3)),
+            MemFault::BusError { .. }
+            | MemFault::ReadOnlyWrite { .. }
+            | MemFault::DecompressCorrupt { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn fault_va(&self) -> Option<u64> {
+        match *self {
+            MemFault::AddressSizeFault { va, .. }
+            | MemFault::TranslationFault { va, .. }
+            | MemFault::AccessFlagFault { va, .. }
+            | MemFault::PermissionFault { va, .. } => Some(va),
+            MemFault::BusError { .. }
+            | MemFault::ReadOnlyWrite { .. }
+            | MemFault::DecompressCorrupt { .. } => None,
+        }
+    }
 }
 
 /// Physical address space implemented by the host machine (`VmAppleBus`, etc.).

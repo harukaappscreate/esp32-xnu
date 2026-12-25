@@ -1,67 +1,103 @@
-=== esp32-xnu 0.4.0 (XNU 25.5.0) ===
-fw=0.4.0 no-SD rst=Some(ChipPowerOn)
-XIP OK va=0x3C830000 226pg (14432KB)
+=== esp32-xnu 0.5.0 (XNU 25.5.0) ===
+fw=0.5.0 lz4-PSRAM no-SD rst=Some(ChipPowerOn)
+XIP OK va=0x3C840000 227pg (14512KB)
 PSRAM 8192KB bad=0 (763ms)
-MEM cpu=7464B bus=8256B pool=512pg
-Booting XNU 25.5.0 -> BSD Copyright...
+MEM cpu=7480B bus=152B meta=31744B hot=384p pool=512p
+Booting XNU 25.5.0 -> hello...
 Darwin Kernel Version 25.5.0: Fri Dec 25 04:45:40 UTC 2026; haruka_apps:xnu-12377.121.6/RELEASE_ARM64_VMAPPLE
-pmap_startup() init/release time: 5615 microsec
-vm_page_bootstrap: 2076 free pages, 932 wired pages
-CHK 5M OK pc=0xFFFFFE0007438CE4 chk=0xBC392AE09B5E85F1 247187 ips fiq=0
-CHK 10M OK pc=0xFFFFFE0007438FDC chk=0x1598CE49048BD38F 257203 ips fiq=0
-CHK 15M OK pc=0xFFFFFE0007438D38 chk=0x12242454CCDEAAA8 260708 ips fiq=0
-CHK 20M OK pc=0xFFFFFE0007438CB8 chk=0x9410BD569E8472CD 262494 ips fiq=0
-CHK 25M OK pc=0xFFFFFE0007438F60 chk=0xCCC5AC15876027A4 263573 ips fiq=0
+pmap_startup() init/release time: 5601 microsec
+vm_page_bootstrap: 2071 free pages, 937 wired pages
+CHK 5M OK pc=0xFFFFFE000743CCE4 chk=0xCD1262E37D006BAA 198386 ips fiq=0 p=115+0 out=0 in=0
+CHK 10M OK pc=0xFFFFFE0007B0EE98 chk=0xB4F2F5C518F5778C 203583 ips fiq=0 p=115+0 out=0 in=0
+CHK 15M OK pc=0xFFFFFE000743CD9C chk=0x6053D86CEA80CC19 205362 ips fiq=0 p=115+0 out=0 in=0
+CHK 20M OK pc=0xFFFFFE000743CCC4 chk=0x3F7F288429F9AB78 206262 ips fiq=0 p=115+0 out=0 in=0
+CHK 25M OK pc=0xFFFFFE0007B0F688 chk=0x5CDA51493629F152 206806 ips fiq=0 p=115+0 out=0 in=0
+CHK 30M OK pc=0xFFFFFE000743CD30 chk=0x7C45532B49FDF5EA 207171 ips fiq=0 p=115+0 out=0 in=0
 VM bootstrap: 73 maps, 256 entries and 64 nodes available
 Maximum number of VM swap files: 100
-CHK 30M OK pc=0xFFFFFE0007438DEC chk=0x9287E98504770FBA 264062 ips fiq=0
 vm: "vm_compressor_mode" is 4
 VM bootstrap done: 71 maps, 235 entries and 60 nodes left
-CHK 35M OK pc=0xFFFFFE0007438CAC chk=0xF29633D0DF835CBA 262214 ips fiq=0
-CHK 40M OK pc=0xFFFFFE0007B0455C chk=0x7FEF1B964FE140B0 262708 ips fiq=0
-CHK 45M OK pc=0xFFFFFE0007438BA8 chk=0xC8E17BD9F3A881B9 263027 ips fiq=0
-CHK 50M OK pc=0xFFFFFE0007438DE4 chk=0x49B11EB48E85F896 262443 ips fiq=0
+CHK 35M OK pc=0xFFFFFE0007B0F5FC chk=0xB3A3D80A0E7BEDFF 205452 ips fiq=0 p=161+0 out=0 in=0
+CHK 40M OK pc=0xFFFFFE0007B0EFE4 chk=0xB0084F781874A827 205761 ips fiq=0 p=162+0 out=0 in=0
+CHK 45M OK pc=0xFFFFFE000743CCF8 chk=0xD058B8B76CFAEB57 205921 ips fiq=0 p=163+0 out=0 in=0
+CHK 50M OK pc=0xFFFFFE000743CCC4 chk=0xFDA5F44EABD0A78B 205358 ips fiq=0 p=179+0 out=0 in=0
 standard timeslicing quantum is 10000 us
 standard background quantum is 2500 us
-CHK 55M OK pc=0xFFFFFE0007438CD0 chk=0xB820FE6FE0E54367 261833 ips fiq=0
-Firehose configured: 16 chunks, 8 io pages
-OSLog stream configured: stream: 8192 bytes, cache: 2112 bytes
+CHK 55M OK pc=0xFFFFFE000743CF30 chk=0xFEBEA8C4B000BC52 204873 ips fiq=0 p=222+0 out=0 in=0
 Log queues configured: slot count: 9, per-slot size: 32768, total size: 294912
 Long logs support configured: size: 16384
+OSLog stream configured: stream: 8192 bytes, cache: 2112 bytes
+Firehose configured: 16 chunks, 8 io pages
 [trap_telemetry] trap_telemetry_init
 mig_table_max_displ = 90 mach_kobj_count = 384
 debug_log_init: Error!! gPanicBase is still not initialized
-CHK 60M OK pc=0xFFFFFE0007438BB0 chk=0x03181CBD86B1D119 260146 ips fiq=0
-CHK 65M OK pc=0xFFFFFE0007438CFC chk=0x2D3F556F95ABA02E 260297 ips fiq=0
+CHK 60M OK pc=0xFFFFFE000743CE24 chk=0xCAA53310DBD26488 203542 ips fiq=0 p=303+0 out=0 in=0
+CHK 65M OK pc=0xFFFFFE000743CDE0 chk=0x36E7B1AE971BC693 203706 ips fiq=0 p=315+0 out=0 in=0
 debug_log_init: Error!! gPanicBase is still not initialized
 kdp_core zlib memory 0x8000
 Serial requested, consistent debug disabled or debug boot arg not present, configuring debugging over serial
 iBoot version: 
 iBoot Stage 2 version: 
-CHK 70M OK pc=0xFFFFFE0007438EF4 chk=0x160427D854EB3F45 259613 ips fiq=0
-CHK 75M OK pc=0xFFFFFE0007438CB0 chk=0x05F401BF9828CCB9 259446 ips fiq=0
+CHK 70M OK pc=0xFFFFFE000743CCD0 chk=0xC081FC344EB2EA51 203050 ips fiq=0 p=354+0 out=0 in=0
+CHK 75M OK pc=0xFFFFFE000743CCC4 chk=0x8A75F4B4BA2E2BB2 202883 ips fiq=0 p=370+0 out=0 in=0
 "name" not a kext
+"RAMDisk" not a kext
 vm: creating swapout thread
 vm: creating swapfile creation thread
 vm: creating swapfile GC thread
 lockdown_mode: error getting state from nvram
 lockdown_mode: lockdown mode in nvram is off
-CHK 80M OK pc=0xFFFFFE0007438CCC chk=0xE77C7EAA52194DC8 258595 ips fiq=1
 keepsyms boot arg specified; keeping linkedit segment for symbols.
-CHK 85M OK pc=0xFFFFFE0007B04564 chk=0x1809237966A74516 258394 ips fiq=9
+CHK 80M OK pc=0xFFFFFE000743CEDC chk=0x8EDE031FF876E70B 201642 ips fiq=1 p=384+1 out=15 in=0
+CHK 85M OK pc=0xFFFFFE000743E2B4 chk=0xF64BE7C77D16AE28 201510 ips fiq=8 p=384+2 out=29 in=0
 IOServicePH::kIOMessageSystemCapabilityChange: will 0xf->0xf
 IOServicePH::systemPowerChange to 0x30
 IOServicePH::kIOMessageSystemCapabilityChange: did 0xf->0xf
-CHK 90M OK pc=0xFFFFFE0007438D94 chk=0xDA03D633FB1D9144 257290 ips fiq=25
+CHK 90M OK pc=0xFFFFFE0007B0EFE0 chk=0x789E04DC2D570DF9 200265 ips fiq=25 p=384+3 out=44 in=0
+VMAPPLE: platform expert registered; no SecureRootName handler, so root devices are not authenticated
 Copyright (c) 1982, 1986, 1989, 1991, 1993
+	The Regents of the University of California. All rights reserved.
+
+MAC Framework successfully initialized
+using 256 buffer headers and 256 cluster IO buffer headers
+ktriage_register_subsystem_strings: set subsystem 8 strings
+mbinit: done [0 MB total pool size, (0/0) split]
+New aio workqueue implementation selected
+CHK 95M OK pc=0xFFFFFE000743CBD8 chk=0x1003E277C2B09988 199256 ips fiq=37 p=384+3 out=88 in=11
+dlil_init: Waiting for all the create dlil kernel threads to get scheduled at least once.
+dlil_init: All the created dlil kernel threads have been scheduled at least once. Proceeding.
+CHK 100M OK pc=0xFFFFFE000743CFEC chk=0xCF29A3198D3A00E5 199197 ips fiq=45 p=384+2 out=113 in=15
+CHK 105M OK pc=0xFFFFFE000743CEBC chk=0x39D7E15F2A299FF5 198273 ips fiq=53 p=384+9 out=149 in=16
+CHK 110M OK pc=0xFFFFFE0007B0F228 chk=0x75C0FAAD41FB683A 197353 ips fiq=60 p=384+12 out=196 in=16
+CHK 115M OK pc=0xFFFFFE0007B0EFC4 chk=0x686311120AFEB62E 196167 ips fiq=68 p=384+12 out=206 in=16
+ifnet_attach: All kernel threads created for interface lo0 have been scheduled at least once. Proceeding.
+ifnet_attach: Waiting for all kernel threads created for interface gif0 to get scheduled at least once.
+ifnet_attach: All kernel threads created for interface gif0 have been scheduled at least once. Proceeding.
+skip attaching fsw to lo0 using legacy TX model
+ifnet_attach: Waiting for all kernel threads created for interface stf0 to get scheduled at least once.
+ifnet_attach: All kernel threads created for interface stf0 have been scheduled at least once. Proceeding.
+Added memory device md0/rmd0 (01000000/11000000) at <ptr> for 000000000000C000
+BSD root: md0, major 1, minor 0
+spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+CHK 120M OK pc=0xFFFFFE000746E264 chk=0xFF954086AF8463A3 195384 ips fiq=74 p=384+13 out=232 in=24
+vm: initializing swap
+vm: starting swapout thread
+vm: starting swapfile creation thread
+vm: starting swapfile GC thread
+VM Swap Subsystem is ON
+load_init_program: attempting to load /sbin/launchd
+CHK 125M OK pc=0xFFFFFE0007B0F5D4 chk=0x1A0E6513BA40FBE2 194325 ips fiq=84 p=384+15 out=338 in=40
+hello from haruka_apps
 
 Darwin Kernel Version 25.5.0: Fri Dec 25 04:45:40 UTC 2026; haruka_apps:xnu-12377.121.6/RELEASE_ARM64_VMAPPLE
-vm_page_bootstrap: 2076 free pages, 932 wired pages
+vm_page_bootstrap: 2071 free pages, 937 wired pages
 Copyright (c) 1982, 1986, 1989, 1991, 1993
-INSNS=92194616 (PC match) CHK=18/18 OK
-FINAL pc=0xFFFFFE0007A6BA98 chk=0xF6B058E0F72AC629
-EMU=359147ms (256704 insns/s)
-WALL=359845ms (256205 insns/s)
-PSRAM=431/512pg (6896KB cow=128 z=303)
-IO r=1594 w=1600 tx=1590B RO_ERR=0
+hello from haruka_apps
+INSNS=128108014 (PC match) CHK=25/25 OK
+FINAL pc=0xFFFFFE0007A708D4 chk=0x7661ED3BC5E0283B
+EMU=661809ms (193572 insns/s)
+WALL=663587ms (193053 insns/s)
+MEM pk=415/512p h=384 c=31p (485KB)
+SW evict=531 (z=185 fl=3 cmp=343 raw=0) reload=90 (z=5 fl=0 dec=85 raw=0) compact=0 verify_ok=85 cow=130 z=695
+IO r=3235 w=3241 tx=3231B cmp=0
 PASS (power-cycle 3x to confirm)

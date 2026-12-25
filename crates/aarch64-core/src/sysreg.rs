@@ -92,6 +92,7 @@ pub struct SysRegs {
     pub uao: u64,
     pub dit: u64,
     pub ssbs: u64,
+    pub allint: u64,
 
     // EL1 exception / FP state
     pub elr_el1: u64,
@@ -168,6 +169,7 @@ impl Default for SysRegs {
             uao: 0,
             dit: 0,
             ssbs: 0,
+            allint: 0,
 
             elr_el1: 0,
             spsr_el1: 0,
@@ -424,8 +426,9 @@ impl SysRegs {
             x if x == sys_id(3, 3, 4, 2, 5) => self.dit = val & (1 << 24),
             x if x == sys_id(3, 3, 4, 2, 6) => self.ssbs = val & (1 << 12),
             // S3_3_C4_C4_0: FPCR / S3_3_C4_C4_1: FPSR
-            // ARMv8 without trapped FP exceptions (matches QEMU virt): FPCR[15,12:8] (0x9F00) RAZ/WI.
-            x if x == sys_id(3, 3, 4, 4, 0) => self.fpcr = val & 0x07C8_0007,
+            // ARMv8 without trapped FP exceptions (matches QEMU virt): FPCR[15,12:8] (0x9F00) RAZ/WI;
+            // bit 13 (EBF) is writable.
+            x if x == sys_id(3, 3, 4, 4, 0) => self.fpcr = val & 0x07C8_2007,
             x if x == sys_id(3, 3, 4, 4, 1) => self.fpsr = val,
             // S3_0_C4_C6_0: ICC_PMR_EL1
             x if x == sys_id(3, 0, 4, 6, 0) => self.icc_pmr_el1 = val & 0xFF,

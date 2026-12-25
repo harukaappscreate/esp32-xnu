@@ -2,8 +2,8 @@
 
 [package]
 name = "esp32xnu"
-description = "ESP32-S3 (N16R8) Flash-XIP + PSRAM runner for XNU VMAPPLE (Darwin 25.5.0 banner)"
-version = "0.4.0"
+description = "ESP32-S3 (N16R8) Flash-XIP + PSRAM LZ4 runner for XNU VMAPPLE (Darwin 25.5.0, PID 1 hello)"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 authors = ["haruka_apps"]

@@ -3,7 +3,7 @@
 //! Copyright (c) 2026 haruka_apps. MIT License.
 
 use crate::memory::{Bus, MemFault};
-use crate::mmu::{at_s1e1r, walk_s1e1, Tlb};
+use crate::mmu::{at_s1, current_asid, effective_va, walk_s1, AccessType, Tlb};
 use crate::simd;
 use crate::sysreg::{sys_id_from_insn, SysRegs, TimerSource};
 
@@ -34,12 +34,15 @@ pub struct Cpu {
     pub sp: u64,
     pub pc: u64,
     pub nzcv: u32, // bits [31:28] = N, Z, C, V
+    pub el: u8,    // CurrentEL: 0 or 1
     pub sp_sel: u8,
     pub sp_el0: u64,
     pub sp_el1: u64,
     pub insns: u64,
     pub exclusive_addr: Option<u64>,
     pub last_mem_va: u64,
+    pub last_mem_is_write: bool,
+    pub last_mem_is_cm: bool,
     pub v: [[u64; 2]; 32],
     pub sys: SysRegs,
     pub tlb: Tlb,
@@ -58,12 +61,15 @@ impl Cpu {
             sp: 0,
             pc: 0,
             nzcv: 0,
+            el: 1,
             sp_sel: 1,
             sp_el0: 0,
             sp_el1: 0,
             insns: 0,
             exclusive_addr: None,
             last_mem_va: 0,
+            last_mem_is_write: false,
+            last_mem_is_cm: false,
             v: [[0; 2]; 32],
             sys: SysRegs::default(),
             tlb: Tlb::new(),
@@ -76,10 +82,11 @@ impl Cpu {
             | (self.sys.dit as u32 & (1 << 24))
             | (self.sys.uao as u32 & (1 << 23))
             | (self.sys.pan as u32 & (1 << 22))
+            | (self.sys.allint as u32 & (1 << 13))
             | (self.sys.ssbs as u32 & (1 << 12))
             | (self.sys.daif as u32 & 0x3C0)
-            | 0x4
-            | (self.sp_sel as u32 & 1)
+            | ((self.el as u32 & 3) << 2)
+            | (if self.el == 0 { 0 } else { self.sp_sel as u32 & 1 })
     }
 
     #[inline]
@@ -88,35 +95,99 @@ impl Cpu {
         self.sys.dit = (pstate & (1 << 24)) as u64;
         self.sys.uao = (pstate & (1 << 23)) as u64;
         self.sys.pan = (pstate & (1 << 22)) as u64;
+        self.sys.allint = (pstate & (1 << 13)) as u64;
         self.sys.ssbs = (pstate & (1 << 12)) as u64;
         self.sys.daif = (pstate & 0x3C0) as u64;
-        self.sp_sel = (pstate & 1) as u8;
+        self.el = ((pstate >> 2) & 3) as u8;
+        self.sp_sel = if self.el == 0 { 0 } else { (pstate & 1) as u8 };
     }
 
+    /// Enter an EL1 exception vector (shared by FIQ, IRQ, SVC, and sync aborts).
     #[inline]
-    pub fn take_fiq(&mut self) {
-        self.sys.elr_el1 = self.pc;
+    pub fn enter_el1_exception(&mut self, vector_offset: u64, elr: u64, esr: Option<u64>, far: Option<u64>) {
+        self.sys.elr_el1 = elr;
         self.sys.spsr_el1 = self.pstate() as u64;
-        let offset = if self.sp_sel == 0 { 0x100 } else { 0x300 };
+        if let Some(e) = esr {
+            self.sys.esr_el1 = e;
+        }
+        if let Some(f) = far {
+            self.sys.far_el1 = f;
+        }
         self.nzcv = 0; // Matches QEMU AArch64 TakeException (original flags preserved in SPSR_EL1)
+        self.sys.uao = 0;
+        self.sys.dit = 0;
         self.sys.daif = 0x3C0;
         if (self.sys.sctlr_el1 & (1 << 23)) == 0 {
             self.sys.pan = 1 << 22;
         }
+        if ((self.sys.id_aa64pfr1_el1 >> 36) & 0xF) != 0 && (self.sys.sctlr_el1 & (1 << 61)) == 0 {
+            self.sys.allint = 1 << 13; // FEAT_NMI: ALLINT = ~SCTLR_EL1.NMI on EL1 entry
+        }
         self.sys.ssbs = ((self.sys.sctlr_el1 >> 44) & 1) << 12; // DSSBS -> PSTATE.SSBS
+        self.el = 1;
         self.set_sp_sel(1);
         self.exclusive_addr = None;
-        self.pc = self.sys.vbar_el1.wrapping_add(offset);
+        self.pc = self.sys.vbar_el1.wrapping_add(vector_offset);
+    }
+
+    #[inline]
+    pub fn take_fiq(&mut self) {
+        let offset = if self.el == 0 {
+            0x500
+        } else if self.sp_sel == 0 {
+            0x100
+        } else {
+            0x300
+        };
+        self.enter_el1_exception(offset, self.pc, None, None);
     }
 
     #[inline]
     pub fn maybe_take_fiq(&mut self, fiq_line: bool) -> bool {
-        if fiq_line && (self.sys.daif & (1 << 6)) == 0 {
+        if fiq_line && (self.el == 0 || (self.sys.daif & (1 << 6)) == 0) {
             self.take_fiq();
             true
         } else {
             false
         }
+    }
+
+    /// Take a synchronous Instruction or Data Abort to EL1.
+    #[inline]
+    pub fn take_sync_abort(
+        &mut self,
+        is_iabt: bool,
+        is_write: bool,
+        is_cm: bool,
+        fault_va: u64,
+        fsc: u8,
+    ) {
+        let from_el0 = self.el == 0;
+        let vec_off = if from_el0 {
+            0x400
+        } else if self.sp_sel == 0 {
+            0x000
+        } else {
+            0x200
+        };
+        let ec: u64 = if is_iabt {
+            if from_el0 { 0x20 } else { 0x21 }
+        } else if from_el0 {
+            0x24
+        } else {
+            0x25
+        };
+        let mut iss = fsc as u64;
+        if !is_iabt {
+            if is_cm {
+                iss |= 1 << 8;
+            }
+            if is_write {
+                iss |= 1 << 6;
+            }
+        }
+        let esr = (ec << 26) | (1 << 25) | iss;
+        self.enter_el1_exception(vec_off, self.pc, Some(esr), Some(fault_va));
     }
 
     #[inline]
@@ -182,14 +253,28 @@ impl Cpu {
 
     #[inline]
     pub fn translate<B: Bus>(&mut self, bus: &mut B, va: u64) -> Result<u64, MemFault> {
+        self.translate_ex(bus, va, AccessType::Read, self.el == 0)
+    }
+
+    #[inline]
+    pub fn translate_ex<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u64,
+        access: AccessType,
+        is_el0: bool,
+    ) -> Result<u64, MemFault> {
         if (self.sys.sctlr_el1 & 1) == 0 {
             return Ok(va);
         }
-        if let Some(pa) = self.tlb.lookup(va) {
+        let pan_active = self.el == 1 && !is_el0 && self.sys.pan != 0;
+        let asid = current_asid(&self.sys);
+        let eff_va = effective_va(&self.sys, va, access);
+        if let Some(pa) = self.tlb.lookup(eff_va, asid, access, is_el0, pan_active) {
             return Ok(pa);
         }
-        let res = walk_s1e1(bus, &self.sys, va)?;
-        self.tlb.insert(va, res.pa, res.page_shift, res.attr_idx, res.sh);
+        let res = walk_s1(bus, &self.sys, va, access, is_el0, pan_active)?;
+        self.tlb.insert(eff_va, res.pa, res.page_shift, res.attr_idx, res.sh, res.perms, res.asid);
         Ok(res.pa)
     }
 
@@ -219,29 +304,114 @@ impl Cpu {
     }
 
     #[inline]
-    fn read_mem<B: Bus>(&mut self, bus: &mut B, va: u64, size: u32) -> Result<u64, MemFault> {
+    fn read_mem_ex<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u64,
+        size: u32,
+        unpriv: bool,
+    ) -> Result<u64, MemFault> {
+        let is_el0 = self.el == 0 || unpriv;
         self.last_mem_va = va;
-        let pa = self.translate(bus, va)?;
-        match size {
-            1 => Ok(bus.read_u8(pa)? as u64),
-            2 => Ok(bus.read_u16(pa)? as u64),
-            4 => Ok(bus.read_u32(pa)? as u64),
-            8 => bus.read_u64(pa),
-            _ => Err(MemFault::BusError { pa }),
+        self.last_mem_is_write = false;
+        self.last_mem_is_cm = false;
+        let end_va = va.wrapping_add(size.saturating_sub(1) as u64);
+        if ((va ^ end_va) & !0xFFF) == 0 {
+            let pa = self.translate_ex(bus, va, AccessType::Read, is_el0)?;
+            return match size {
+                1 => Ok(bus.read_u8(pa)? as u64),
+                2 => Ok(bus.read_u16(pa)? as u64),
+                4 => Ok(bus.read_u32(pa)? as u64),
+                8 => bus.read_u64(pa),
+                _ => Err(MemFault::BusError { pa }),
+            };
         }
+        // Cross-page load: translate both pages before reading so faults report exact VA.
+        let mut pas = [0u64; 8];
+        for i in 0..size as usize {
+            let bva = va.wrapping_add(i as u64);
+            self.last_mem_va = bva;
+            pas[i] = self.translate_ex(bus, bva, AccessType::Read, is_el0)?;
+        }
+        let mut buf = [0u8; 8];
+        for i in 0..size as usize {
+            buf[i] = bus.read_u8(pas[i])?;
+        }
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    #[inline]
+    fn read_mem<B: Bus>(&mut self, bus: &mut B, va: u64, size: u32) -> Result<u64, MemFault> {
+        self.read_mem_ex(bus, va, size, false)
+    }
+
+    #[inline]
+    fn write_mem_ex<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u64,
+        size: u32,
+        val: u64,
+        unpriv: bool,
+    ) -> Result<(), MemFault> {
+        let is_el0 = self.el == 0 || unpriv;
+        self.last_mem_va = va;
+        self.last_mem_is_write = true;
+        self.last_mem_is_cm = false;
+        let end_va = va.wrapping_add(size.saturating_sub(1) as u64);
+        if ((va ^ end_va) & !0xFFF) == 0 {
+            let pa = self.translate_ex(bus, va, AccessType::Write, is_el0)?;
+            return match size {
+                1 => bus.write_u8(pa, val as u8),
+                2 => bus.write_u16(pa, val as u16),
+                4 => bus.write_u32(pa, val as u32),
+                8 => bus.write_u64(pa, val),
+                _ => Err(MemFault::BusError { pa }),
+            };
+        }
+        // Cross-page store: translate EVERY byte before mutating memory so aborts never tear.
+        let mut pas = [0u64; 8];
+        for i in 0..size as usize {
+            let bva = va.wrapping_add(i as u64);
+            self.last_mem_va = bva;
+            pas[i] = self.translate_ex(bus, bva, AccessType::Write, is_el0)?;
+        }
+        let bytes = val.to_le_bytes();
+        for i in 0..size as usize {
+            bus.write_u8(pas[i], bytes[i])?;
+        }
+        Ok(())
     }
 
     #[inline]
     fn write_mem<B: Bus>(&mut self, bus: &mut B, va: u64, size: u32, val: u64) -> Result<(), MemFault> {
-        self.last_mem_va = va;
-        let pa = self.translate(bus, va)?;
-        match size {
-            1 => bus.write_u8(pa, val as u8),
-            2 => bus.write_u16(pa, val as u16),
-            4 => bus.write_u32(pa, val as u32),
-            8 => bus.write_u64(pa, val),
-            _ => Err(MemFault::BusError { pa }),
+        self.write_mem_ex(bus, va, size, val, false)
+    }
+
+    #[inline]
+    fn precheck_write_range<B: Bus>(&mut self, bus: &mut B, va: u64, size: u32) -> Result<(), MemFault> {
+        if size == 0 {
+            return Ok(());
         }
+        self.last_mem_is_write = true;
+        self.last_mem_is_cm = false;
+        let is_el0 = self.el == 0;
+        let end_va = va.wrapping_add((size - 1) as u64);
+        self.last_mem_va = va;
+        let _ = self.translate_ex(bus, va, AccessType::Write, is_el0)?;
+        if ((va ^ end_va) & !0xFFF) != 0 {
+            let mut cur = (va & !0xFFF).wrapping_add(0x1000);
+            loop {
+                let target = if cur <= end_va { cur } else { end_va };
+                self.last_mem_va = target;
+                let _ = self.translate_ex(bus, target, AccessType::Write, is_el0)?;
+                if target == end_va {
+                    break;
+                }
+                cur = cur.wrapping_add(0x1000);
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -268,6 +438,7 @@ impl Cpu {
             4 => self.write_mem(bus, va, 4, val[0]),
             8 => self.write_mem(bus, va, 8, val[0]),
             16 => {
+                self.precheck_write_range(bus, va, 16)?;
                 self.write_mem(bus, va, 8, val[0])?;
                 self.write_mem(bus, va.wrapping_add(8), 8, val[1])
             }
@@ -283,7 +454,17 @@ impl Cpu {
         hvc: &mut H,
     ) -> Result<u32, StepError> {
         let pc = self.pc;
-        let pa = self.translate(bus, pc).map_err(StepError::Memory)?;
+        let pa = match self.translate_ex(bus, pc, AccessType::Fetch, self.el == 0) {
+            Ok(p) => p,
+            Err(fault) => {
+                if let Some(fsc) = fault.fsc() {
+                    self.take_sync_abort(true, false, false, fault.fault_va().unwrap_or(pc), fsc);
+                    self.insns = self.insns.wrapping_add(1);
+                    return Ok(0);
+                }
+                return Err(StepError::Memory(fault));
+            }
+        };
         let insn = bus.fetch_u32(pa).map_err(StepError::Memory)?;
         self.step_with_opcode(insn, bus, timer, hvc)?;
         Ok(insn)
@@ -316,7 +497,17 @@ impl Cpu {
             _ => Err(StepError::Undefined { pc, insn }),
         };
 
-        res?;
+        if let Err(err) = res {
+            if let StepError::Memory(fault) = err {
+                if let Some(fsc) = fault.fsc() {
+                    let fva = fault.fault_va().unwrap_or(self.last_mem_va);
+                    self.take_sync_abort(false, self.last_mem_is_write, self.last_mem_is_cm, fva, fsc);
+                    self.insns = self.insns.wrapping_add(1);
+                    return Ok(());
+                }
+            }
+            return Err(err);
+        }
         self.pc = next_pc;
         self.insns = self.insns.wrapping_add(1);
         Ok(())
@@ -522,13 +713,16 @@ impl Cpu {
         if insn == 0xD69F_03E0 || (insn & 0xFFFF_FBFF) == 0xD69F_0BFF {
             let target = self.sys.elr_el1;
             let spsr = self.sys.spsr_el1 as u32;
+            let target_el = ((spsr >> 2) & 3) as u8;
             self.nzcv = spsr & 0xF000_0000;
             self.sys.dit = (spsr & (1 << 24)) as u64;
             self.sys.uao = (spsr & (1 << 23)) as u64;
             self.sys.pan = (spsr & (1 << 22)) as u64;
+            self.sys.allint = (spsr & (1 << 13)) as u64;
             self.sys.ssbs = (spsr & (1 << 12)) as u64;
             self.sys.daif = (spsr & 0x3C0) as u64;
-            self.set_sp_sel((spsr & 1) as u8);
+            self.set_sp_sel(if target_el == 0 { 0 } else { (spsr & 1) as u8 });
+            self.el = target_el;
             self.exclusive_addr = None;
             *next_pc = target;
             return Ok(());
@@ -542,6 +736,21 @@ impl Cpu {
                 self.x[30] = pc.wrapping_add(4);
             }
             *next_pc = target;
+            return Ok(());
+        }
+        // SVC #imm16
+        if (insn & 0xFFE0_001F) == 0xD400_0001 {
+            let imm16 = ((insn >> 5) & 0xFFFF) as u64;
+            let esr = (0x15u64 << 26) | (1u64 << 25) | imm16;
+            let vec_off = if self.el == 0 {
+                0x400
+            } else if self.sp_sel == 0 {
+                0x000
+            } else {
+                0x200
+            };
+            self.enter_el1_exception(vec_off, pc.wrapping_add(4), Some(esr), None);
+            *next_pc = self.pc;
             return Ok(());
         }
         // HVC #imm16
@@ -595,14 +804,44 @@ impl Cpu {
                 // DC ZVA (op1=3, CRn=7, CRm=4, op2=1)
                 (3, 7, 4, 1) => {
                     let base = val & !63u64;
+                    if let Err(mut fault) = self.precheck_write_range(bus, base, 64) {
+                        // Report original unaligned address in FAR_EL1 per ARMv8-A.
+                        fault = match fault {
+                            MemFault::AddressSizeFault { level, .. } => MemFault::AddressSizeFault { va: val, level },
+                            MemFault::TranslationFault { level, .. } => MemFault::TranslationFault { va: val, level },
+                            MemFault::AccessFlagFault { level, .. } => MemFault::AccessFlagFault { va: val, level },
+                            MemFault::PermissionFault { level, .. } => MemFault::PermissionFault { va: val, level },
+                            other => other,
+                        };
+                        self.last_mem_va = val;
+                        return Err(StepError::Memory(fault));
+                    }
                     for i in 0..8 {
                         self.write_mem(bus, base.wrapping_add(i * 8), 8, 0)
                             .map_err(StepError::Memory)?;
                     }
                 }
-                // AT S1E1R (op1=0, CRn=7, CRm=8, op2=0)
+                // AT S1E1R / S1E1W / S1E0R / S1E0W (op1=0, CRn=7, CRm=8, op2=0..=3)
                 (0, 7, 8, 0) => {
-                    self.sys.par_el1 = at_s1e1r(bus, &self.sys, val);
+                    self.sys.par_el1 = at_s1(bus, &self.sys, val, AccessType::Read, false, false);
+                }
+                (0, 7, 8, 1) => {
+                    self.sys.par_el1 = at_s1(bus, &self.sys, val, AccessType::Write, false, false);
+                }
+                (0, 7, 8, 2) => {
+                    self.sys.par_el1 = at_s1(bus, &self.sys, val, AccessType::Read, true, false);
+                }
+                (0, 7, 8, 3) => {
+                    self.sys.par_el1 = at_s1(bus, &self.sys, val, AccessType::Write, true, false);
+                }
+                // AT S1E1RP / S1E1WP (op1=0, CRn=7, CRm=9, op2=0..=1)
+                (0, 7, 9, 0) => {
+                    let pan_active = self.el == 1 && self.sys.pan != 0;
+                    self.sys.par_el1 = at_s1(bus, &self.sys, val, AccessType::Read, false, pan_active);
+                }
+                (0, 7, 9, 1) => {
+                    let pan_active = self.el == 1 && self.sys.pan != 0;
+                    self.sys.par_el1 = at_s1(bus, &self.sys, val, AccessType::Write, false, pan_active);
                 }
                 // TLBI * (op1=0/4, CRn=8)
                 (_, 8, _, _) => {
@@ -623,6 +862,8 @@ impl Cpu {
                 0xC208 => if self.sp_sel == 0 { self.sp } else { self.sp_el0 },
                 // SPSel (S3_0_C4_C2_0)
                 0xC210 => self.sp_sel as u64,
+                // CurrentEL (S3_0_C4_C2_2)
+                0xC212 => (self.el as u64) << 2,
                 // NZCV (S3_3_C4_C2_0)
                 0xDA10 => self.nzcv as u64,
                 _ => self.sys.read(id, self.insns, timer),
@@ -778,6 +1019,7 @@ impl Cpu {
                 self.v[rt as usize] = v1;
                 self.v[rt2 as usize] = v2;
             } else {
+                self.precheck_write_range(bus, addr, scale * 2).map_err(StepError::Memory)?;
                 self.write_v(bus, addr, scale, self.v[rt as usize]).map_err(StepError::Memory)?;
                 self.write_v(bus, addr.wrapping_add(scale as u64), scale, self.v[rt2 as usize]).map_err(StepError::Memory)?;
             }
@@ -792,6 +1034,7 @@ impl Cpu {
                 self.set_reg(rt2, v2, scale == 8);
             }
         } else {
+            self.precheck_write_range(bus, addr, scale * 2).map_err(StepError::Memory)?;
             self.write_mem(bus, addr, scale, self.get_x(rt)).map_err(StepError::Memory)?;
             self.write_mem(bus, addr.wrapping_add(scale as u64), scale, self.get_x(rt2)).map_err(StepError::Memory)?;
         }
@@ -811,10 +1054,10 @@ impl Cpu {
         let rt = insn & 0x1F;
 
         let base = self.get_x_or_sp(rn);
-        let (addr, writeback_addr) = if is_unsigned_imm {
+        let (addr, writeback_addr, unpriv) = if is_unsigned_imm {
             let scale_shift = if is_vec && (opc & 2) != 0 { 4 } else { size };
             let imm12 = ((insn >> 10) & 0xFFF) as u64;
-            (base.wrapping_add(imm12 << scale_shift), None)
+            (base.wrapping_add(imm12 << scale_shift), None, false)
         } else if (insn >> 21) & 1 != 0 {
             // Register offset
             let rm = (insn >> 16) & 0x1F;
@@ -823,17 +1066,18 @@ impl Cpu {
             let scale_shift = if is_vec && (opc & 2) != 0 { 4 } else { size };
             let shift = if s == 1 { scale_shift } else { 0 };
             let idx = extend_reg(self.get_x(rm), option, shift);
-            (base.wrapping_add(idx), None)
+            (base.wrapping_add(idx), None, false)
         } else {
             let imm9 = ((insn >> 12) & 0x1FF) as u64;
             let off = sign_extend(imm9, 9);
             let wb = (insn >> 10) & 3;
             match wb {
-                0b00 | 0b10 => (base.wrapping_add(off), None),               // unscaled / unpriv
-                0b01 => (base, Some(base.wrapping_add(off))),                // post-index
+                0b00 => (base.wrapping_add(off), None, false),                // unscaled
+                0b10 => (base.wrapping_add(off), None, !is_vec && self.sys.uao == 0), // unpriv (LDTR/STTR)
+                0b01 => (base, Some(base.wrapping_add(off)), false),          // post-index
                 0b11 => {
                     let a = base.wrapping_add(off);
-                    (a, Some(a))                                             // pre-index
+                    (a, Some(a), false)                                       // pre-index
                 }
                 _ => unreachable!(),
             }
@@ -858,15 +1102,15 @@ impl Cpu {
         } else {
             let bytes = 1u32 << size;
             if opc == 0 {
-                // STR
-                self.write_mem(bus, addr, bytes, self.get_x(rt)).map_err(StepError::Memory)?;
+                // STR / STTR
+                self.write_mem_ex(bus, addr, bytes, self.get_x(rt), unpriv).map_err(StepError::Memory)?;
             } else if opc == 1 {
-                // LDR (zero-extended)
-                let val = self.read_mem(bus, addr, bytes).map_err(StepError::Memory)?;
+                // LDR / LDTR (zero-extended)
+                let val = self.read_mem_ex(bus, addr, bytes, unpriv).map_err(StepError::Memory)?;
                 self.set_reg(rt, val, size == 3);
             } else {
-                // LDRS (sign-extended: opc==2 -> 64-bit, opc==3 -> 32-bit)
-                let raw = self.read_mem(bus, addr, bytes).map_err(StepError::Memory)?;
+                // LDRS / LDTRS (sign-extended: opc==2 -> 64-bit, opc==3 -> 32-bit)
+                let raw = self.read_mem_ex(bus, addr, bytes, unpriv).map_err(StepError::Memory)?;
                 let sext = match size {
                     0 => raw as u8 as i8 as i64 as u64,
                     1 => raw as u16 as i16 as i64 as u64,
@@ -1219,6 +1463,42 @@ impl Cpu {
         let rd = insn & 0x1F;
         let rn = (insn >> 5) & 0x1F;
         let rm = (insn >> 16) & 0x1F;
+
+        // Add/subtract (with carry): ADC / ADCS / SBC / SBCS
+        if (insn & 0x1FE0_FC00) == 0x1A00_0000 {
+            let sub = (insn >> 30) & 1 != 0;
+            let set_flags = (insn >> 29) & 1 != 0;
+            let a = self.get_reg(rn, sf);
+            let b = self.get_reg(rm, sf);
+            let carry_in = ((self.nzcv >> 29) & 1) as u64;
+            let op2_val = if sub { !b } else { b };
+            let (res, flags) = if sf {
+                let u_sum = (a as u128) + (op2_val as u128) + (carry_in as u128);
+                let s_sum = (a as i64 as i128) + (op2_val as i64 as i128) + (carry_in as i128);
+                let r = u_sum as u64;
+                let n = ((r >> 63) & 1) as u32;
+                let z = (r == 0) as u32;
+                let c = ((u_sum >> 64) != 0) as u32;
+                let v = ((s_sum as i64 as i128) != s_sum) as u32;
+                (r, (n << 31) | (z << 30) | (c << 29) | (v << 28))
+            } else {
+                let a32 = a as u32;
+                let b32 = op2_val as u32;
+                let u_sum = (a32 as u64) + (b32 as u64) + carry_in;
+                let s_sum = (a32 as i32 as i64) + (b32 as i32 as i64) + (carry_in as i64);
+                let r = u_sum as u32;
+                let n = (r >> 31) & 1;
+                let z = (r == 0) as u32;
+                let c = ((u_sum >> 32) != 0) as u32;
+                let v = ((s_sum as i32 as i64) != s_sum) as u32;
+                (r as u64, (n << 31) | (z << 30) | (c << 29) | (v << 28))
+            };
+            self.set_reg(rd, res, sf);
+            if set_flags {
+                self.nzcv = flags;
+            }
+            return Ok(());
+        }
 
         // Data-processing (3 source): MADD/MSUB/SMADDL/UMADDL/SMULH/UMULH
         if op1 == 1 && (insn & 0x1F00_0000) == 0x1B00_0000 {

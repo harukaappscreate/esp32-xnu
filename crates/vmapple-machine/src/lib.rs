@@ -4,10 +4,13 @@
 
 #![no_std]
 
+pub mod compressed_ram;
 pub mod gicv3;
+pub mod lz4;
 pub mod pl011;
 pub mod sparse_ram;
 
+pub use compressed_ram::{CompressedMeta, CompressedSparseRam};
 pub use sparse_ram::SparseBootRam;
 
 use aarch64_core::{Bus, MemFault, SysRegs};

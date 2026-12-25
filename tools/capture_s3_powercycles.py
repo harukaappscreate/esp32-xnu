@@ -32,6 +32,7 @@ DEFAULT_LAYOUT = Path(__file__).resolve().parent.parent / "firmware/esp32s3/src/
 EXPECTED_BANNER_PREFIX = "Darwin Kernel Version 25.5.0:"
 EXPECTED_VM_PAGE_PREFIX = "vm_page_bootstrap:"
 EXPECTED_BSD_COPY_PREFIX = "Copyright (c) 1982"
+EXPECTED_HELLO_PREFIX = "hello from haruka_apps"
 
 
 def load_expected(layout: Path) -> dict:
@@ -95,7 +96,24 @@ def parse_metrics(log_text: str, expected: dict) -> dict:
     banner = None
     vm_page = None
     bsd_copy = None
+    hello = None
     ro_err = None
+    peak_pages = None
+    pool_pages = None
+    hot_used = None
+    peak_comp_pages = None
+    sw_evict = None
+    sw_evict_z = None
+    sw_evict_fl = None
+    sw_evict_cmp = None
+    sw_evict_raw = None
+    sw_reload = None
+    sw_reload_z = None
+    sw_reload_fl = None
+    sw_reload_dec = None
+    sw_reload_raw = None
+    sw_compact = None
+    sw_verify_ok = None
     passed = False
     reset_reason = None
     error_lines: list[str] = []
@@ -109,6 +127,8 @@ def parse_metrics(log_text: str, expected: dict) -> dict:
             vm_page = line
         if line.startswith(EXPECTED_BSD_COPY_PREFIX):
             bsd_copy = line
+        if line.startswith(EXPECTED_HELLO_PREFIX):
+            hello = line
         if line.startswith("CHK ") and " OK " in line:
             last_chk_ok = line
         if line.startswith("ERR:") or line.startswith("*** PANIC"):
@@ -132,6 +152,31 @@ def parse_metrics(log_text: str, expected: dict) -> dict:
         if m:
             wall_ms = int(m.group(1))
             wall_ips = int(m.group(2))
+        m = re.search(r"MEM\s+pk=(\d+)/(\d+)p\s+h=(\d+)\s+c=(\d+)p", line)
+        if m:
+            peak_pages = int(m.group(1))
+            pool_pages = int(m.group(2))
+            hot_used = int(m.group(3))
+            peak_comp_pages = int(m.group(4))
+        m = re.search(
+            r"SW\s+evict=(\d+)\s+\(z=(\d+)\s+fl=(\d+)\s+cmp=(\d+)\s+raw=(\d+)\)\s+"
+            r"reload=(\d+)\s+\(z=(\d+)\s+fl=(\d+)\s+dec=(\d+)\s+raw=(\d+)\)\s+"
+            r"compact=(\d+)\s+verify_ok=(\d+)",
+            line,
+        )
+        if m:
+            sw_evict = int(m.group(1))
+            sw_evict_z = int(m.group(2))
+            sw_evict_fl = int(m.group(3))
+            sw_evict_cmp = int(m.group(4))
+            sw_evict_raw = int(m.group(5))
+            sw_reload = int(m.group(6))
+            sw_reload_z = int(m.group(7))
+            sw_reload_fl = int(m.group(8))
+            sw_reload_dec = int(m.group(9))
+            sw_reload_raw = int(m.group(10))
+            sw_compact = int(m.group(11))
+            sw_verify_ok = int(m.group(12))
         m = re.search(r"RO_ERR=(\d+)", line)
         if m:
             ro_err = int(m.group(1))
@@ -139,14 +184,36 @@ def parse_metrics(log_text: str, expected: dict) -> dict:
             passed = True
 
     require_bsd = expected["insns"] > 50_000_000
+    require_hello = expected["insns"] > 100_000_000
+    ro_ok = (ro_err == 0) if ro_err is not None else (sw_evict is not None and not error_lines)
+    sw_ok = True
+    exp_sw = expected.get("expect_sw") or {}
+    if sw_evict is not None:
+        if sw_verify_ok != (sw_reload_dec + sw_reload_raw):
+            sw_ok = False
+    if exp_sw.get("evict") is not None and sw_evict != exp_sw["evict"]:
+        sw_ok = False
+    if exp_sw.get("evict_cmp") is not None and sw_evict_cmp != exp_sw["evict_cmp"]:
+        sw_ok = False
+    if exp_sw.get("reload") is not None and sw_reload != exp_sw["reload"]:
+        sw_ok = False
+    if exp_sw.get("reload_dec") is not None and sw_reload_dec != exp_sw["reload_dec"]:
+        sw_ok = False
+    if exp_sw.get("verify_ok") is not None and sw_verify_ok != exp_sw["verify_ok"]:
+        sw_ok = False
+    if exp_sw.get("peak_pages") is not None and peak_pages != exp_sw["peak_pages"]:
+        sw_ok = False
+
     verified = (
         passed
         and banner is not None
         and (not require_bsd or bsd_copy is not None)
+        and (not require_hello or hello is not None)
         and insns == expected["insns"]
         and chk_ok == expected["chk"]
         and (final_chk or "").upper() == expected["final_chk"].upper()
-        and ro_err == 0
+        and ro_ok
+        and sw_ok
         and not error_lines
     )
     return {
@@ -155,6 +222,7 @@ def parse_metrics(log_text: str, expected: dict) -> dict:
         "banner": banner,
         "vm_page": vm_page,
         "bsd_copy": bsd_copy,
+        "hello": hello,
         "insns": insns,
         "chk": chk_ok,
         "last_chk_ok": last_chk_ok,
@@ -166,6 +234,22 @@ def parse_metrics(log_text: str, expected: dict) -> dict:
         "wall_ms": wall_ms,
         "wall_ips": wall_ips,
         "ro_err": ro_err,
+        "peak_pages": peak_pages,
+        "pool_pages": pool_pages,
+        "hot_used": hot_used,
+        "peak_comp_pages": peak_comp_pages,
+        "sw_evict": sw_evict,
+        "sw_evict_z": sw_evict_z,
+        "sw_evict_fl": sw_evict_fl,
+        "sw_evict_cmp": sw_evict_cmp,
+        "sw_evict_raw": sw_evict_raw,
+        "sw_reload": sw_reload,
+        "sw_reload_z": sw_reload_z,
+        "sw_reload_fl": sw_reload_fl,
+        "sw_reload_dec": sw_reload_dec,
+        "sw_reload_raw": sw_reload_raw,
+        "sw_compact": sw_compact,
+        "sw_verify_ok": sw_verify_ok,
     }
 
 
@@ -205,6 +289,9 @@ LIVE_PREFIXES = (
     "vm_page_bootstrap:",
     "CHK ",
     "Copyright (c) 1982",
+    "hello from haruka_apps",
+    "MEM ",
+    "SW ",
     "ERR:",
     "PASS ",
     "*** PANIC",
@@ -268,23 +355,30 @@ def read_one_bundle(port: str, timeout_s: float = 45.0, live_log: bool = False) 
             pass
 
 
-def capture_current(out_dir: Path, prefix: str, expected: dict, boot_timeout: float) -> int:
+def capture_current(out_dir: Path, prefix: str, expected: dict, boot_timeout: float, trigger: str = "capture_current") -> int:
     port = find_port()
     if not port:
         print("ERR: no USB serial device found", flush=True)
         return 1
-    raw = read_one_bundle(port, timeout_s=boot_timeout)
+    raw = read_one_bundle(port, timeout_s=boot_timeout, live_log=True)
     if raw is None:
         print("ERR: timed out waiting for complete log+LCD bundle", flush=True)
         return 1
     m = save_artifacts(raw, out_dir, prefix, expected)
+    m["trigger"] = trigger
+    metrics_path = out_dir / f"{prefix}_metrics.json"
+    metrics_path.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[{prefix}] verified={m['verified']} reset={m['reset_reason']} "
+        f"[{prefix} ({trigger})] verified={m['verified']} reset={m['reset_reason']} "
         f"insns={m['insns']} chk={m['chk']} emu={m['emu_ms']}ms ({m['emu_ips']} ips) "
-        f"wall={m['wall_ms']}ms ({m['wall_ips']} ips) fnv32={m['lcd_fnv32']} "
+        f"wall={m['wall_ms']}ms ({m['wall_ips']} ips) pk={m['peak_pages']}/{m['pool_pages']}p "
+        f"ev={m['sw_evict']}(cmp={m['sw_evict_cmp']}) rl={m['sw_reload']}(dec={m['sw_reload_dec']}) "
+        f"ok={m['sw_verify_ok']} fnv32={m['lcd_fnv32']} "
         f"log={m['log_file']} png={m['lcd_png']} png2x={m['lcd_png_2x']}",
         flush=True,
     )
+    if not m["verified"]:
+        print(f"[{prefix}] FIRST DIVERGENCE: last_chk_ok={m['last_chk_ok']} errors={m['error_lines']}", flush=True)
     return 0 if m["verified"] else 1
 
 
@@ -336,14 +430,16 @@ def watch_powercycles(count: int, out_dir: Path, expected: dict, boot_timeout: f
     return 0 if all_ok else 1
 
 
-def watch_hybrid(powercycles: int, serial_resets: int, out_dir: Path, expected: dict, boot_timeout: float) -> int:
+def watch_hybrid(powercycles: int, serial_resets: int, out_dir: Path, expected: dict, boot_timeout: float, start_run: int = 1) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
-    total = powercycles + serial_resets
+    count = powercycles + serial_resets
+    total = start_run + count - 1
     results: list[dict] = []
-    summary_path = out_dir / "summary.json"
+    summary_path = out_dir / (f"summary_{start_run}_{total}.json" if start_run > 1 else "summary.json")
 
-    for i in range(1, total + 1):
-        trigger = "usb_power_cycle" if i <= powercycles else "serial_rts_reset"
+    for offset in range(count):
+        i = start_run + offset
+        trigger = "usb_power_cycle" if offset < powercycles else "serial_rts_reset"
         if trigger == "usb_power_cycle":
             if find_port() is not None:
                 print(f"[run {i}/{total} ({trigger})] Waiting for USB unplug...", flush=True)
@@ -397,17 +493,19 @@ def watch_hybrid(powercycles: int, serial_resets: int, out_dir: Path, expected: 
         print(
             f"[run {i}/{total} ({trigger})] {'PASS' if m['verified'] else 'FAIL'} "
             f"reset={m['reset_reason']} insns={m['insns']} chk={m['chk']} "
-            f"emu={m['emu_ms']}ms ({m['emu_ips']} ips) fnv32={m['lcd_fnv32']} "
+            f"emu={m['emu_ms']}ms ({m['emu_ips']} ips) pk={m['peak_pages']}/{m['pool_pages']}p "
+            f"ev={m['sw_evict']}(cmp={m['sw_evict_cmp']}) rl={m['sw_reload']}(dec={m['sw_reload_dec']}) "
+            f"ok={m['sw_verify_ok']} fnv32={m['lcd_fnv32']} "
             f"log={m['log_file']} png={m['lcd_png_2x']}",
             flush=True,
         )
         if not m["verified"]:
             print(f"[run {i}/{total}] FIRST DIVERGENCE: last_chk_ok={m['last_chk_ok']} errors={m['error_lines']}", flush=True)
-            summary_path.write_text(json.dumps({"all_verified": False, "count": total, "runs": results}, indent=2) + "\n", encoding="utf-8")
+            summary_path.write_text(json.dumps({"all_verified": False, "count": count, "runs": results}, indent=2) + "\n", encoding="utf-8")
             return 1
 
-    all_ok = len(results) == total and all(r["verified"] for r in results)
-    summary = {"all_verified": all_ok, "count": total, "runs": results}
+    all_ok = len(results) == count and all(r["verified"] for r in results)
+    summary = {"all_verified": all_ok, "count": count, "runs": results}
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"DONE: all_verified={all_ok} summary={summary_path}", flush=True)
     return 0 if all_ok else 1
@@ -417,20 +515,36 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--capture-current", type=Path, help="Capture one bundle from current port into DIR")
     ap.add_argument("--prefix", default="boot0_rts", help="Output filename prefix for --capture-current")
+    ap.add_argument("--trigger", default="capture_current", help="Trigger label recorded in metrics JSON")
     ap.add_argument("--watch-powercycles", type=int, help="Wait for N USB unplug/replug cycles")
     ap.add_argument("--watch-hybrid", action="store_true", help="Run power-cycles followed by serial RTS resets")
     ap.add_argument("--powercycles", type=int, default=1, help="Number of USB power-cycles in --watch-hybrid")
     ap.add_argument("--serial-resets", type=int, default=2, help="Number of serial RTS resets in --watch-hybrid")
+    ap.add_argument("--start-run", type=int, default=1, help="Starting run index for --watch-hybrid")
     ap.add_argument("--out-dir", type=Path, default=Path("third_party/s3_runs"))
     ap.add_argument("--layout", type=Path, default=DEFAULT_LAYOUT, help="xnu_layout.rs the firmware was built with")
     ap.add_argument("--boot-timeout", type=float, default=600.0, help="Seconds to wait for a complete boot bundle")
+    ap.add_argument("--expect-evict", type=int)
+    ap.add_argument("--expect-evict-cmp", type=int)
+    ap.add_argument("--expect-reload", type=int)
+    ap.add_argument("--expect-reload-dec", type=int)
+    ap.add_argument("--expect-verify-ok", type=int)
+    ap.add_argument("--expect-peak-pages", type=int)
     args = ap.parse_args()
     expected = load_expected(args.layout)
+    expected["expect_sw"] = {
+        "evict": args.expect_evict,
+        "evict_cmp": args.expect_evict_cmp,
+        "reload": args.expect_reload,
+        "reload_dec": args.expect_reload_dec,
+        "verify_ok": args.expect_verify_ok,
+        "peak_pages": args.expect_peak_pages,
+    }
 
     if args.capture_current is not None:
-        return capture_current(args.capture_current, args.prefix, expected, args.boot_timeout)
+        return capture_current(args.capture_current, args.prefix, expected, args.boot_timeout, args.trigger)
     if args.watch_hybrid:
-        return watch_hybrid(args.powercycles, args.serial_resets, args.out_dir, expected, args.boot_timeout)
+        return watch_hybrid(args.powercycles, args.serial_resets, args.out_dir, expected, args.boot_timeout, args.start_run)
     if args.watch_powercycles is not None:
         return watch_powercycles(args.watch_powercycles, args.out_dir, expected, args.boot_timeout)
     ap.error("Specify --capture-current, --watch-powercycles, or --watch-hybrid")
