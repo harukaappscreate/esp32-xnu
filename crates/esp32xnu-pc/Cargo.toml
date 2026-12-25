@@ -1,0 +1,11 @@
+[package]
+name = "esp32xnu-pc"
+description = "PC lockstep verifier (vs QEMU) and standalone XNU VMAPPLE boot runner"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["haruka_apps"]
+
+[dependencies]
+aarch64-core = { path = "../aarch64-core" }
+vmapple-machine = { path = "../vmapple-machine" }

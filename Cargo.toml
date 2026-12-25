@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aarch64-core",
+    "crates/vmapple-machine",
+    "crates/esp32xnu-pc",
+]
+exclude = ["firmware/esp32s3"]

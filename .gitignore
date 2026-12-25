@@ -1,0 +1,11 @@
+target/
+firmware/esp32s3/target/
+firmware/esp32s3/build/
+*.bin
+*.img
+*.elf
+*_raw.txt
+third_party/
+.DS_Store
+__pycache__/
+*.pyc

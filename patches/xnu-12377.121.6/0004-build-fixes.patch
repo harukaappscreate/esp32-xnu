@@ -1,0 +1,70 @@
+Extend the CoreEntitlements stand-in, add entitlement key names, skip missing .exports files.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: the entitlement key names follow patches/15.0/entitlements.patch of blacktop/darwin-xnu-build, Copyright (c) 2023-2025 blacktop
+(https://github.com/blacktop/darwin-xnu-build; MIT, see LICENSES/darwin-xnu-build-MIT.txt)
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights
+Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/EXTERNAL_HEADERS/CoreEntitlements/V2/API.h b/EXTERNAL_HEADERS/CoreEntitlements/V2/API.h
+--- a/EXTERNAL_HEADERS/CoreEntitlements/V2/API.h
++++ b/EXTERNAL_HEADERS/CoreEntitlements/V2/API.h
+@@ -1,6 +1,12 @@
+ #ifndef _CORE_ENTITLEMENTS_V2_API_H_
+ #define _CORE_ENTITLEMENTS_V2_API_H_
+ 
++#include <stdint.h>
++#include <CoreEntitlements/CoreEntitlements.h>
++
+ /* Minimal open-source build stub; XNU proper only stores a pointer to CEKernelAPI_t. */
++typedef struct CEContext {
++	uint64_t opaque;
++} CEContext_t;
+ 
+ #endif /* _CORE_ENTITLEMENTS_V2_API_H_ */
+diff --git a/EXTERNAL_HEADERS/CodeSignature/Entitlements.h b/EXTERNAL_HEADERS/CodeSignature/Entitlements.h
+new file mode 100644
+--- /dev/null
++++ b/EXTERNAL_HEADERS/CodeSignature/Entitlements.h
+@@ -0,0 +1,10 @@
++#ifndef _CODESIGNATURE_ENTITLEMENTS_H_
++#define _CODESIGNATURE_ENTITLEMENTS_H_
++
++/* Minimal open-source build stub for entitlement key names referenced by XNU. */
++#define kCSWebBrowserHostEntitlement       "com.apple.developer.web-browser-engine.host"
++#define kCSWebBrowserGPUEntitlement        "com.apple.developer.web-browser-engine.rendering"
++#define kCSWebBrowserNetworkEntitlement    "com.apple.developer.web-browser-engine.networking"
++#define kCSWebBrowserWebContentEntitlement "com.apple.developer.web-browser-engine.webcontent"
++
++#endif /* _CODESIGNATURE_ENTITLEMENTS_H_ */
+diff --git a/config/Makefile b/config/Makefile
+--- a/config/Makefile
++++ b/config/Makefile
+@@ -45,7 +45,7 @@
+ EXPORT_SOURCE_ARCH_CONFIG_LC := $(CURRENT_ARCH_CONFIG_LC)
+ endif
+ 
+-EXPORTS_FILES := $(foreach symbolset,$(SYMBOL_COMPONENT_LIST),$(symbolset).exports \
++EXPORTS_FILES := $(foreach symbolset,$(SYMBOL_COMPONENT_LIST),$(notdir $(wildcard $(SOURCE)/$(symbolset).exports)) \
+ 	$(symbolset).$(EXPORT_SOURCE_ARCH_CONFIG_LC).exports \
+ 	$(notdir $(wildcard $(SOURCE)/$(symbolset).$(EXPORT_SOURCE_ARCH_CONFIG_LC).$(PLATFORM).exports))) \
+ 	Unused.exports

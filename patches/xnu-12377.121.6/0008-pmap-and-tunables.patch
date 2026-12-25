@@ -1,0 +1,81 @@
+Complete the SART stand-in for pmap.c and add an empty per-SoC tunables macro.
+
+Modification of Apple's xnu-12377.121.6, made on 2026-12-25 by haruka_apps.
+License: Apple Public Source License 2.0 (APPLE_LICENSE in this folder).
+
+Adapted from: patches/0009 and patches/0010 of elkir0/darwintv, Copyright (c) 2026 DarwinTV contributors
+(https://github.com/elkir0/darwintv; its patches/ are APSL 2.0)
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights
+Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+---
+diff --git a/osfmk/arm64/ppl/sart.h b/osfmk/arm64/ppl/sart.h
+--- a/osfmk/arm64/ppl/sart.h
++++ b/osfmk/arm64/ppl/sart.h
+@@ -1,12 +1,40 @@
+ /*
+  * Minimal open-source build stub for SART on VMAPPLE (APSL-2.0).
++ * Adapted from elkir0/darwintv 0009 (APSL-2.0).
+  */
+ #ifndef _ARM64_PPL_SART_H_
+ #define _ARM64_PPL_SART_H_
++
++#include <mach/vm_param.h>
++#include <stdint.h>
++#include <stdbool.h>
+ 
+ static inline void
+ sart_bootstrap(void)
+ {
+ }
+ 
++#define ptep_get_iommu(pte_p) NULL
++
++static void pmap_phys_write_disable(vm_address_t va);
++
++extern void pmap_ppl_lockdown_page(vm_address_t kva, uint64_t lockdown_flag, bool ppl_writable);
++extern void pmap_ppl_unlockdown_page(vm_address_t kva, uint64_t lockdown_flag, bool ppl_writable);
++
++static inline void
++pmap_ppl_lockdown_pages(vm_address_t kva, vm_size_t size, uint64_t lockdown_flag, bool ppl_writable)
++{
++	for (vm_address_t va = kva; va < kva + size; va += PAGE_SIZE) {
++		pmap_ppl_lockdown_page(va, lockdown_flag, ppl_writable);
++	}
++}
++
++static inline void
++pmap_ppl_unlockdown_pages(vm_address_t kva, vm_size_t size, uint64_t lockdown_flag, bool ppl_writable)
++{
++	for (vm_address_t va = kva; va < kva + size; va += PAGE_SIZE) {
++		pmap_ppl_unlockdown_page(va, lockdown_flag, ppl_writable);
++	}
++}
++
+ #endif /* _ARM64_PPL_SART_H_ */
+diff --git a/osfmk/arm64/tunables/tunables.s b/osfmk/arm64/tunables/tunables.s
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/tunables/tunables.s
+@@ -0,0 +1,5 @@
++/*
++ * Minimal empty per-SoC tunables stub for VMAPPLE (APSL-2.0).
++ */
++.macro APPLY_TUNABLES midr_reg, tmp1, tmp2
++.endm

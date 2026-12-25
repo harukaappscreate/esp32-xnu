@@ -1,0 +1,40 @@
+[workspace]
+
+[package]
+name = "esp32xnu"
+description = "ESP32-S3 (N16R8) Flash-XIP + PSRAM runner for XNU VMAPPLE (Darwin 25.5.0 banner)"
+version = "0.2.2"
+edition = "2021"
+license = "MIT"
+authors = ["haruka_apps"]
+
+[[bin]]
+name = "esp32xnu"
+path = "src/xnu_main.rs"
+test = false
+bench = false
+
+[dependencies]
+esp-hal = { version = "~1.2.2", features = ["esp32s3", "log-04", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3", "log-04"] }
+esp-alloc = { version = "0.11.0", features = ["esp32s3"] }
+# Use `jtag-serial` instead of `auto` to avoid esp-println 0.18.0 S3 EP1 FIFO bug.
+esp-println = { version = "0.18.0", default-features = false, features = ["esp32s3", "jtag-serial", "critical-section"] }
+log = "0.4.27"
+critical-section = "1.2.0"
+
+aarch64-core = { path = "../../crates/aarch64-core" }
+vmapple-machine = { path = "../../crates/vmapple-machine" }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+opt-level = 3
+
+[patch.crates-io]
+# Fix split global_asm! in Reset (rustc does not guarantee ordering of separate items).
+xtensa-lx-rt = { path = "patches/xtensa-lx-rt" }
